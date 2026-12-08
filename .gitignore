@@ -1,0 +1,9 @@
+# Generated videos and temporary files
+output/
+*.mp4
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db
