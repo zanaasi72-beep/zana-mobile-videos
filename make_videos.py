@@ -183,10 +183,16 @@ def configure_reshaper_for_font(font_path: str) -> None:
 class PhoneEntry:
     phone_display: str
     price_iqd: int
+    section_col: int = 0
 
     @property
     def price_display(self) -> str:
-        return f"{self.price_iqd:,} دینار"
+        thousands = self.price_iqd / 1000.0
+        if abs(thousands - round(thousands)) < 1e-6:
+            num_str = f"{int(round(thousands)):,}"
+        else:
+            num_str = f"{thousands:g}"
+        return f"{num_str} هەزار"
 
 
 @dataclass
@@ -306,31 +312,40 @@ THEMES: List[ThemeConfig] = [
 # Google Sheet Parsing
 # ---------------------------------------------------------------------------
 def clean_phone_number(raw: str) -> Optional[str]:
-    text = BIDI_CONTROL_RE.sub("", raw or "")
+    if not raw or "\n" in raw or "\r" in raw:
+        return None
+    text = BIDI_CONTROL_RE.sub("", raw)
     text = text.translate(DIGIT_TRANSLATION)
     # Keep digits, spaces, and hyphens only; strip trailing dots/junk
     text = re.sub(r"[^\d\s\-]", "", text)
     text = re.sub(r"\s+", " ", text).strip(" -")
     digits_only = re.sub(r"\D", "", text)
-    if len(digits_only) < 8:
+    # Valid Iraqi mobile numbers are 10-11 digits starting with 07 (e.g. 0770/0771/0777/0750)
+    if not (10 <= len(digits_only) <= 11 and digits_only.startswith("07")):
         return None
     return text
 
 
 def parse_price_iqd(raw: str) -> Optional[int]:
-    text = BIDI_CONTROL_RE.sub("", raw or "").strip()
+    if not raw or "\n" in raw or "\r" in raw:
+        return None
+    text = BIDI_CONTROL_RE.sub("", raw).strip()
+    # Skip sold items (e.g. "فرۆشراوە")
+    if "فرۆش" in text:
+        return None
     text = text.translate(DIGIT_TRANSLATION)
-    # Extract leading or embedded numeric value (handles "15", "10هەزار", "55 هەزار", etc.)
+    # Extract numeric value in thousands (handles "20", "25هەزار", "70..", etc.)
     match = re.search(r"(\d+(?:\.\d+)?)", text.replace(",", ""))
     if not match:
         return None
     val = float(match.group(1))
-    if val <= 0:
+    if val <= 0 or val > 50000:
         return None
     return int(round(val * 1000))
 
 
 def fetch_sheet_entries(sheet_id: str = SHEET_ID) -> List[PhoneEntry]:
+    """Scan ALL columns across the Google Sheet for (mobile number, price) pairs."""
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
     resp = requests.get(url, timeout=30)
     resp.raise_for_status()
@@ -341,19 +356,53 @@ def fetch_sheet_entries(sheet_id: str = SHEET_ID) -> List[PhoneEntry]:
     seen_digits = set()
 
     for row in rows[1:]:  # Skip header row
-        if len(row) < 2:
-            continue
-        phone = clean_phone_number(row[0])
-        price_iqd = parse_price_iqd(row[1])
-        if not phone or not price_iqd:
-            continue
-        digits_key = re.sub(r"\D", "", phone)
-        if digits_key in seen_digits:
-            continue
-        seen_digits.add(digits_key)
-        entries.append(PhoneEntry(phone_display=phone, price_iqd=price_iqd))
+        col = 0
+        while col + 1 < len(row):
+            phone = clean_phone_number(row[col])
+            if phone:
+                price_iqd = parse_price_iqd(row[col + 1])
+                if price_iqd:
+                    digits_key = re.sub(r"\D", "", phone)
+                    if digits_key not in seen_digits:
+                        seen_digits.add(digits_key)
+                        entries.append(
+                            PhoneEntry(phone_display=phone, price_iqd=price_iqd, section_col=col)
+                        )
+                    col += 2
+                    continue
+            col += 1
 
     return entries
+
+
+def select_diverse_entries(
+    entries: List[PhoneEntry],
+    count: int,
+    rng: random.Random,
+) -> List[PhoneEntry]:
+    """Pick `count` numbers spread across different sections/columns of the sheet."""
+    by_section: dict = {}
+    for e in entries:
+        by_section.setdefault(e.section_col, []).append(e)
+
+    section_keys = list(by_section.keys())
+    rng.shuffle(section_keys)
+    for k in section_keys:
+        rng.shuffle(by_section[k])
+
+    selected: List[PhoneEntry] = []
+    while len(selected) < count and section_keys:
+        next_keys = []
+        for k in section_keys:
+            if len(selected) >= count:
+                break
+            bucket = by_section[k]
+            if bucket:
+                selected.append(bucket.pop())
+                if bucket:
+                    next_keys.append(k)
+        section_keys = next_keys
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -1607,6 +1656,43 @@ def decode_custom_music_pcm(
     return stereo[:, 0].copy(), stereo[:, 1].copy()
 
 
+def discover_outro_voice_file() -> Optional[Path]:
+    """Auto-detect an optional human-recorded closing voice clip (e.g. outro.mp3)."""
+    for name in ("outro.mp3", "outro.wav", "outro.m4a", "voice_outro.mp3", "voice_outro.wav"):
+        p = Path(name)
+        if p.is_file():
+            return p
+    return None
+
+
+def decode_audio_clip_mono(
+    clip_path: Path,
+    ffmpeg_bin: str,
+    sample_rate: int = 44100,
+) -> np.ndarray:
+    """Decode a voice recording to normalized mono float32 at sample_rate."""
+    cmd = [
+        ffmpeg_bin,
+        "-loglevel",
+        "error",
+        "-i",
+        str(clip_path),
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-f",
+        "f32le",
+        "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    audio = np.frombuffer(res.stdout, dtype="<f4").copy()
+    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    if peak > 1e-4:
+        audio = audio * (0.90 / peak)
+    return audio
+
+
 def build_final_audio_wav(
     entry: PhoneEntry,
     theme_key: str,
@@ -1615,14 +1701,16 @@ def build_final_audio_wav(
     ffmpeg_bin: str,
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
+    voice_mode: str = "none",
+    outro_voice_path: Optional[Path] = None,
     sample_rate: int = 44100,
 ) -> None:
     """
     Build the complete 44.1kHz stereo audio track:
     - Background music (custom MP3 or built-in copyright-free beat)
-    - Smooth sidechain ducking whenever the Kurdish voice speaks
-    - Crisp Whoosh + Pop SFX right as the phone number arrives (0.48s)
-    - Kurdish Sorani TTS reading the phone number, price, and closing message
+    - Crisp Whoosh + Pop SFX right as the phone number arrives (0.48s) & price pop (0.95s)
+    - Optional real human outro recording (`outro.mp3`) OR optional Kurdish TTS (`outro` / `full`)
+    - Smooth sidechain ducking whenever any voice plays
     """
     n_samples = int(round(duration * sample_rate))
 
@@ -1631,10 +1719,18 @@ def build_final_audio_wav(
     else:
         bg_l, bg_r = synthesize_theme_music_stereo(theme_key, duration, sample_rate)
 
-    # Prepare voice track
+    # Prepare optional voice track
     voice_track = np.zeros(n_samples, dtype=np.float32)
-    voice_start_sec = 0.72
-    if tts_engine is not None:
+    if outro_voice_path is not None:
+        clip = decode_audio_clip_mono(outro_voice_path, ffmpeg_bin, sample_rate)
+        # Place human outro clip cleanly near the end of the video
+        end_margin = int(round(0.45 * sample_rate))
+        start_idx = max(int(round(1.5 * sample_rate)), n_samples - end_margin - len(clip))
+        end_idx = min(n_samples, start_idx + len(clip))
+        if end_idx > start_idx:
+            voice_track[start_idx:end_idx] = clip[: end_idx - start_idx]
+    elif tts_engine is not None and voice_mode == "full":
+        voice_start_sec = 0.72
         segments = build_kurdish_narration_segments(entry)
         max_speech_sec = max(3.0, duration - voice_start_sec - 0.45)
         speech = tts_engine.synthesize_segments_to_fit(
@@ -1644,17 +1740,26 @@ def build_final_audio_wav(
         ve = min(n_samples, vs + len(speech))
         if ve > vs:
             voice_track[vs:ve] = speech[: ve - vs]
+    elif tts_engine is not None and voice_mode == "outro":
+        speech = tts_engine.synthesize_segments_to_fit(
+            [VOICE_OUTRO_KURDISH], max_duration=min(6.0, duration - 2.0), target_sr=sample_rate
+        )
+        end_margin = int(round(0.55 * sample_rate))
+        vs = max(int(round(2.0 * sample_rate)), n_samples - end_margin - len(speech))
+        ve = min(n_samples, vs + len(speech))
+        if ve > vs:
+            voice_track[vs:ve] = speech[: ve - vs]
 
     # Smooth sidechain ducking envelope (lowers background music cleanly during speech)
-    if tts_engine is not None and float(np.max(np.abs(voice_track))) > 0.01:
+    has_voice = float(np.max(np.abs(voice_track))) > 0.01
+    if has_voice:
         active = (np.abs(voice_track) > 0.025).astype(np.float32)
         win = int(sample_rate * 0.35)
-        # Fast smoothed speech activity using cumulative sum
         csum = np.cumsum(np.pad(active, (win // 2, win - win // 2)))
         smooth_act = np.clip((csum[win:] - csum[:-win]) / float(win) * 4.0, 0.0, 1.0)
-        duck_gain = 0.56 - 0.34 * smooth_act  # 0.56 in intro/outro, 0.22 while voice speaks
+        duck_gain = 0.78 - 0.54 * smooth_act  # 0.78 normal, 0.24 while voice speaks
     else:
-        duck_gain = np.full(n_samples, 0.85, dtype=np.float32)
+        duck_gain = np.full(n_samples, 0.92, dtype=np.float32)
 
     mix_l = bg_l * duck_gain
     mix_r = bg_r * duck_gain
@@ -1663,15 +1768,15 @@ def build_final_audio_wav(
     add_number_entrance_sfx(mix_l, mix_r, start_sec=0.48, sample_rate=sample_rate)
     add_price_pop_sfx(mix_l, mix_r, start_sec=0.95, sample_rate=sample_rate)
 
-    # Layer crystal-clear Kurdish voice centered in stereo field
+    # Layer voice centered in stereo field
     mix_l += voice_track * 0.98
     mix_r += voice_track * 0.98
 
     # Master fade-in (0.35s), fade-out (0.85s), and warm soft limiter
     t_all = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
     master_env = np.clip(t_all / 0.35, 0.0, 1.0) * np.clip((duration - t_all) / 0.85, 0.0, 1.0)
-    mix_l = np.tanh(mix_l * 1.15) * master_env * 0.94
-    mix_r = np.tanh(mix_r * 1.15) * master_env * 0.94
+    mix_l = np.tanh(mix_l * 1.25) * master_env * 0.94
+    mix_r = np.tanh(mix_r * 1.25) * master_env * 0.94
 
     stereo = np.stack([mix_l, mix_r], axis=1)
     pcm16 = np.clip(stereo * 32767.0, -32768, 32767).astype("<i2")
@@ -1714,6 +1819,8 @@ def render_video(
     fps: int = FPS,
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
+    voice_mode: str = "none",
+    outro_voice_path: Optional[Path] = None,
     preview_frame_path: Optional[Path] = None,
 ) -> None:
     """Render a single 1080x1920 vertical promo video using Pillow + FFmpeg."""
@@ -1772,6 +1879,8 @@ def render_video(
         ffmpeg_bin=ffmpeg_bin,
         music_path=music_path,
         tts_engine=tts_engine,
+        voice_mode=voice_mode,
+        outro_voice_path=outro_voice_path,
     )
 
     cmd = [
@@ -2070,7 +2179,12 @@ def main() -> int:
     parser.add_argument("--logo", default=None, help="Path to logo image (default: logo.jpg)")
     parser.add_argument("--font", default=None, help="Path to Kurdish TrueType font (default: font.ttf)")
     parser.add_argument("--music", default=None, help="Optional MP3/WAV file or folder of music tracks")
-    parser.add_argument("--no-tts", action="store_true", help="Disable Kurdish TTS voiceover")
+    parser.add_argument(
+        "--voice-mode",
+        choices=["none", "outro", "full"],
+        default="none",
+        help="Voice mode: none (music+SFX or custom outro.mp3), outro (AI ending only), full (AI full)",
+    )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
     parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible selection")
@@ -2093,21 +2207,29 @@ def main() -> int:
     entries = fetch_sheet_entries(args.sheet_id)
     if not entries:
         raise RuntimeError("No valid phone number + price rows found in Google Sheet.")
-    print(f"Loaded {len(entries)} valid numbers from sheet.")
+    num_sections = len({e.section_col for e in entries})
+    print(f"Loaded {len(entries)} unique valid numbers across {num_sections} sheet sections.")
 
     music_files = discover_music_files(args.music)
     if music_files:
-        print(f"Audio mode: Custom music ({len(music_files)} track(s) found) + SFX")
+        print(f"Audio mode: Custom music ({len(music_files)} track(s) found) + Entrance SFX")
     else:
-        print("Audio mode: Built-in copyright-free theme promo beats + SFX")
+        print("Audio mode: Built-in copyright-free theme promo beats + Entrance SFX")
 
-    tts_engine = load_kurdish_tts(enabled=not args.no_tts, cache_dir=Path(args.tts_cache))
-    if tts_engine is not None:
-        print("Voiceover: Sorani Kurdish Neural TTS (Vekol ONNX) active")
+    outro_voice = discover_outro_voice_file()
+    tts_engine: Optional[KurdishTTSEngine] = None
+    if outro_voice is not None:
+        print(f"Outro voice: Custom human recording ({outro_voice.name})")
+    elif args.voice_mode in ("outro", "full"):
+        tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
+        if tts_engine is not None:
+            print(f"Voiceover: Sorani Kurdish Neural TTS active (mode={args.voice_mode})")
+    else:
+        print("Voiceover: Off (clean music + entrance SFX; drop outro.mp3 to add your real voice)")
 
     rng = random.Random(args.seed)
     count = min(args.count, len(entries))
-    selected = rng.sample(entries, count)
+    selected = select_diverse_entries(entries, count, rng)
 
     if music_files:
         rng.shuffle(music_files)
@@ -2133,8 +2255,8 @@ def main() -> int:
         audio_label = track_path.name if track_path else f"Built-in ({theme.key})"
         print(
             f"[{idx}/{count}] Rendering {filename} | "
-            f"Number: {entry.phone_display} | Price: {entry.price_iqd:,} IQD | "
-            f"Theme: {theme.name} | Audio: {audio_label}"
+            f"Number: {entry.phone_display} | Price: {entry.price_display} | "
+            f"Section col: {entry.section_col} | Theme: {theme.name} | Audio: {audio_label}"
         )
         render_video(
             entry=entry,
@@ -2147,6 +2269,8 @@ def main() -> int:
             fps=args.fps,
             music_path=track_path,
             tts_engine=tts_engine,
+            voice_mode=args.voice_mode,
+            outro_voice_path=outro_voice,
             preview_frame_path=preview_path,
         )
         size_mb = out_path.stat().st_size / (1024 * 1024)
