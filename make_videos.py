@@ -7,6 +7,7 @@ Generates 5 visually distinct animated promo videos daily from a Google Sheet.
 import argparse
 import csv
 import io
+import json
 import math
 import os
 import random
@@ -15,6 +16,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import unicodedata
+import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -36,12 +40,16 @@ SHEET_CSV_URL = f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?forma
 VIDEO_WIDTH = 1080
 VIDEO_HEIGHT = 1920
 FPS = 30
-DURATION_SECONDS = 8.0
+DURATION_SECONDS = 14.0
 
 BRAND_NAME = "زانا مۆبایل"
 TOP_HEADLINE = "ژمارەی نایابی ئاسیاسێڵ بە هەرزانترین نرخ"
 BOTTOM_ADDRESS = "کەرکوک - بازاڕی ڕەحیم ئاوە"
 BOTTOM_DELIVERY = "گەیاندنی خێرا بۆ هەموو کوردستان"
+VOICE_OUTRO_KURDISH = "بریکارمان هەیە لە هەموو کوردستان، لەسەر ناوی خۆت تۆماری دەکەین."
+
+TTS_REPO_BASE = "https://huggingface.co/RevgeAI/vekol-tts-ckb-edge/resolve/main"
+TTS_CACHE_DIR = Path(".tts_cache")
 
 KURDISTAN_TZ = timezone(timedelta(hours=3))
 
@@ -1085,6 +1093,597 @@ def draw_theme_background_fx(
 
 
 # ---------------------------------------------------------------------------
+# Audio / Music Support (Custom MP3/WAV + Built-in Copyright-Free Promo Beats)
+# ---------------------------------------------------------------------------
+AUDIO_EXTENSIONS = (".mp3", ".wav", ".m4a", ".aac", ".ogg")
+
+
+def discover_music_files(music_arg: Optional[str] = None) -> List[Path]:
+    """Find user-provided music files (single file, music/ directory, or root music.*)."""
+    if music_arg:
+        p = Path(music_arg)
+        if p.is_file():
+            return [p]
+        if p.is_dir():
+            return sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS)
+        raise FileNotFoundError(f"Music path not found: {p}")
+
+    found: List[Path] = []
+    music_dir = Path("music")
+    if music_dir.is_dir():
+        found.extend(
+            sorted(f for f in music_dir.iterdir() if f.is_file() and f.suffix.lower() in AUDIO_EXTENSIONS)
+        )
+    if not found:
+        for name in ("music.mp3", "music.wav", "music.m4a", "audio.mp3", "bg.mp3"):
+            p = Path(name)
+            if p.is_file():
+                found.append(p)
+    return found
+
+
+def _midi_to_hz(midi: float) -> float:
+    return 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+
+
+def synthesize_theme_music_stereo(
+    theme_key: str,
+    duration: float,
+    sample_rate: int = 44100,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Generate a clean, warm, copyright-free stereo promo music track tailored to each theme.
+    Used automatically when no custom MP3 files are provided in `music/` or `music.mp3`.
+    """
+    # Musical presets per theme: (bpm, chord progressions in MIDI notes, bass MIDI, arp pattern)
+    presets = {
+        "royal_crimson": (
+            100.0,
+            [(62, 65, 69, 72), (58, 62, 65, 69), (55, 58, 62, 65), (57, 61, 64, 67)],
+            [38, 34, 43, 45],
+            [74, 77, 81, 77, 74, 72, 74, 77],
+        ),
+        "cyber_neon": (
+            114.0,
+            [(57, 60, 64, 67), (53, 57, 60, 64), (60, 64, 67, 71), (55, 59, 62, 67)],
+            [45, 41, 36, 43],
+            [69, 72, 76, 79, 76, 72, 74, 76],
+        ),
+        "emerald_gold": (
+            96.0,
+            [(64, 67, 71, 74), (60, 64, 67, 71), (57, 60, 64, 67), (59, 63, 66, 71)],
+            [40, 36, 45, 47],
+            [76, 79, 83, 79, 76, 74, 76, 79],
+        ),
+        "sunset_violet": (
+            110.0,
+            [(53, 56, 60, 63), (61, 65, 68, 72), (56, 60, 63, 68), (63, 67, 70, 75)],
+            [41, 37, 44, 39],
+            [77, 80, 84, 80, 75, 77, 80, 82],
+        ),
+        "obsidian_ruby": (
+            104.0,
+            [(60, 63, 67, 70), (56, 60, 63, 67), (63, 67, 70, 74), (55, 59, 62, 65)],
+            [36, 44, 39, 43],
+            [72, 75, 79, 75, 72, 70, 72, 75],
+        ),
+    }
+
+    bpm, chords, basses, arp = presets.get(theme_key, presets["royal_crimson"])
+    n_samples = int(round(duration * sample_rate))
+    beat_sec = 60.0 / bpm
+    bar_sec = beat_sec * 4.0
+
+    left = np.zeros(n_samples, dtype=np.float32)
+    right = np.zeros(n_samples, dtype=np.float32)
+
+    # 1. Warm Rhodes/pad chords + deep sub-bass (1 chord per bar)
+    num_bars = int(math.ceil(duration / bar_sec))
+    for bar_idx in range(num_bars):
+        start_s = int(round(bar_idx * bar_sec * sample_rate))
+        end_s = min(n_samples, int(round((bar_idx + 1) * bar_sec * sample_rate)))
+        seg_len = end_s - start_s
+        if seg_len <= 0:
+            continue
+
+        t_bar = np.arange(seg_len, dtype=np.float32) / float(sample_rate)
+        attack = np.clip(t_bar / 0.14, 0.0, 1.0)
+        decay = np.exp(-t_bar * 0.55)
+        release = np.clip((t_bar[-1] - t_bar) / 0.12, 0.0, 1.0)
+        pad_env = attack * decay * release
+
+        chord = chords[bar_idx % len(chords)]
+        chord_l = np.zeros(seg_len, dtype=np.float32)
+        chord_r = np.zeros(seg_len, dtype=np.float32)
+        for note_i, midi in enumerate(chord):
+            hz = _midi_to_hz(midi)
+            # Subtle stereo detune for rich, warm width
+            w_l = np.sin(2.0 * np.pi * hz * t_bar) + 0.22 * np.sin(2.0 * np.pi * (hz * 2.0) * t_bar)
+            w_r = np.sin(2.0 * np.pi * (hz * 1.0022) * t_bar + 0.4) + 0.22 * np.sin(
+                2.0 * np.pi * (hz * 2.004) * t_bar
+            )
+            pan = 0.38 + 0.24 * (note_i / max(1, len(chord) - 1))
+            chord_l += w_l * (1.0 - pan * 0.4)
+            chord_r += w_r * (0.6 + pan * 0.4)
+
+        left[start_s:end_s] += (chord_l / len(chord)) * pad_env * 0.28
+        right[start_s:end_s] += (chord_r / len(chord)) * pad_env * 0.28
+
+        # Smooth bass on beats 1 and 3
+        bass_hz = _midi_to_hz(basses[bar_idx % len(basses)])
+        for sub_beat in (0, 2):
+            bs = start_s + int(round(sub_beat * beat_sec * sample_rate))
+            be = min(n_samples, bs + int(round(beat_sec * 1.85 * sample_rate)))
+            bl = be - bs
+            if bl <= 0:
+                continue
+            tb = np.arange(bl, dtype=np.float32) / float(sample_rate)
+            b_env = np.clip(tb / 0.025, 0.0, 1.0) * np.exp(-tb * 2.1)
+            bass_wave = (np.sin(2.0 * np.pi * bass_hz * tb) + 0.18 * np.sin(4.0 * np.pi * bass_hz * tb)) * b_env * 0.26
+            left[bs:be] += bass_wave
+            right[bs:be] += bass_wave
+
+    # 2. Gentle melodic pluck arpeggio (eighth notes)
+    step_sec = beat_sec / 2.0
+    num_steps = int(math.ceil(duration / step_sec))
+    for step_idx in range(num_steps):
+        if step_idx % 8 in (3, 7):  # Musical breathing space
+            continue
+        ss = int(round(step_idx * step_sec * sample_rate))
+        se = min(n_samples, ss + int(round(0.42 * sample_rate)))
+        sl = se - ss
+        if sl <= 0:
+            continue
+        ts = np.arange(sl, dtype=np.float32) / float(sample_rate)
+        midi = arp[step_idx % len(arp)]
+        hz = _midi_to_hz(midi)
+        env = np.clip(ts / 0.008, 0.0, 1.0) * np.exp(-ts * 7.5)
+        pluck = (np.sin(2.0 * np.pi * hz * ts) + 0.30 * np.sin(4.0 * np.pi * hz * ts) * np.exp(-ts * 12.0)) * env * 0.11
+        pan_l = 0.65 if step_idx % 2 == 0 else 0.35
+        left[ss:se] += pluck * pan_l
+        right[ss:se] += pluck * (1.0 - pan_l)
+
+    # 3. Soft modern kick & crisp light shaker percussion
+    rng = np.random.default_rng(abs(hash(theme_key)) % (2**32))
+    num_beats = int(math.ceil(duration / beat_sec))
+    kick_len = int(round(0.14 * sample_rate))
+    tk = np.arange(kick_len, dtype=np.float32) / float(sample_rate)
+    # Pitch-dropping soft sine kick (118Hz -> 44Hz)
+    kick_phase = 2.0 * np.pi * (44.0 * tk + (74.0 / 28.0) * (1.0 - np.exp(-28.0 * tk)))
+    kick_wave = np.sin(kick_phase) * np.clip(tk / 0.004, 0.0, 1.0) * np.exp(-tk * 24.0) * 0.34
+
+    hat_len = int(round(0.045 * sample_rate))
+    th = np.arange(hat_len, dtype=np.float32) / float(sample_rate)
+    hat_env = np.exp(-th * 85.0) * 0.045
+
+    for b in range(num_beats):
+        # Kick on every beat (soft modern promo pulse)
+        ks = int(round(b * beat_sec * sample_rate))
+        ke = min(n_samples, ks + kick_len)
+        if ke > ks:
+            kw = kick_wave[: ke - ks]
+            left[ks:ke] += kw
+            right[ks:ke] += kw
+
+        # Light off-beat shaker
+        hs = int(round((b + 0.5) * beat_sec * sample_rate))
+        he = min(n_samples, hs + hat_len)
+        if he > hs:
+            noise = rng.standard_normal(he - hs).astype(np.float32)
+            # Simple 1st-order high-pass so shaker sounds airy and crisp
+            hp = np.diff(noise, prepend=0.0)
+            hw = hp * hat_env[: he - hs]
+            left[hs:he] += hw * 0.9
+            right[hs:he] += hw * 1.1
+
+    # 4. Return raw stereo float arrays (mastering & ducking happen in build_final_audio_wav)
+    return left, right
+
+
+# ---------------------------------------------------------------------------
+# Sorani Kurdish Number-to-Words & Neural TTS (ONNX) + Sound Effects
+# ---------------------------------------------------------------------------
+KURDISH_DIGITS = {
+    "0": "سفر",
+    "1": "یەک",
+    "2": "دوو",
+    "3": "سێ",
+    "4": "چوار",
+    "5": "پێنج",
+    "6": "شەش",
+    "7": "حەوت",
+    "8": "هەشت",
+    "9": "نۆ",
+}
+
+KURDISH_ONES = [
+    "سفر", "یەک", "دوو", "سێ", "چوار", "پێنج", "شەش", "حەوت", "هەشت", "نۆ",
+    "دە", "یازدە", "دوازدە", "سێزدە", "چواردە", "پازدە", "شازدە", "حەڤدە", "هەژدە", "نۆزدە",
+]
+
+KURDISH_TENS = {
+    20: "بیست",
+    30: "سی",
+    40: "چل",
+    50: "پەنجا",
+    60: "شەست",
+    70: "حەفتا",
+    80: "هەشتا",
+    90: "نەوەد",
+}
+
+
+def number_to_kurdish(n: int) -> str:
+    """Convert a non-negative integer into natural spoken Sorani Kurdish words."""
+    if n < 0:
+        return number_to_kurdish(-n)
+    if n < 20:
+        return KURDISH_ONES[n]
+    if n < 100:
+        tens = (n // 10) * 10
+        rem = n % 10
+        return KURDISH_TENS[tens] if rem == 0 else f"{KURDISH_TENS[tens]} و {KURDISH_ONES[rem]}"
+    if n < 1000:
+        hundreds = n // 100
+        rem = n % 100
+        h_word = "سەد" if hundreds == 1 else f"{KURDISH_ONES[hundreds]} سەد"
+        return h_word if rem == 0 else f"{h_word} و {number_to_kurdish(rem)}"
+    if n < 1_000_000:
+        thousands = n // 1000
+        rem = n % 1000
+        t_word = "هەزار" if thousands == 1 else f"{number_to_kurdish(thousands)} هەزار"
+        return t_word if rem == 0 else f"{t_word} و {number_to_kurdish(rem)}"
+    millions = n // 1_000_000
+    rem = n % 1_000_000
+    m_word = "ملیۆنێک" if millions == 1 else f"{number_to_kurdish(millions)} ملیۆن"
+    return m_word if rem == 0 else f"{m_word} و {number_to_kurdish(rem)}"
+
+
+def digits_to_kurdish(s: str) -> str:
+    return " ".join(KURDISH_DIGITS[ch] for ch in s if ch in KURDISH_DIGITS)
+
+
+def phone_to_kurdish_speech(phone_display: str) -> str:
+    """Read an Iraqi/Kurdish mobile number naturally in Sorani Kurdish."""
+    groups = [re.sub(r"\D", "", g) for g in re.split(r"[\s\-]+", phone_display.strip())]
+    groups = [g for g in groups if g]
+    if not groups:
+        return ""
+
+    spoken_parts: List[str] = []
+    for idx, g in enumerate(groups):
+        if idx == 0:
+            # Prefix like 0770 / 0771 / 0777 is always spoken digit-by-digit in Kurdistan
+            spoken_parts.append(digits_to_kurdish(g))
+        elif g.startswith("0") or len(g) == 1:
+            # Groups with leading zeros (e.g. 006, 000, 05) spoken digit-by-digit
+            spoken_parts.append(digits_to_kurdish(g))
+        elif len(g) in (2, 3):
+            spoken_parts.append(number_to_kurdish(int(g)))
+        elif len(g) == 4 and int(g) % 1000 == 0:
+            # Clean thousands like 6000, 7000 -> "شەش هەزار"
+            spoken_parts.append(number_to_kurdish(int(g)))
+        else:
+            spoken_parts.append(digits_to_kurdish(g))
+
+    return "، ".join(spoken_parts)
+
+
+def build_kurdish_narration_segments(entry: PhoneEntry) -> List[str]:
+    spoken_phone = phone_to_kurdish_speech(entry.phone_display)
+    spoken_price = number_to_kurdish(entry.price_iqd)
+    return [
+        f"ژمارەی نایابی ئاسیاسێڵ: {spoken_phone}.",
+        f"نرخی تەنها {spoken_price} دینارە.",
+        VOICE_OUTRO_KURDISH,
+    ]
+
+
+class KurdishTTSEngine:
+    """Fast CPU Sorani Kurdish (ckb) neural TTS using Vekol Piper ONNX model."""
+
+    def __init__(self, cache_dir: Path = TTS_CACHE_DIR) -> None:
+        import onnxruntime as ort
+
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        model_path = self.cache_dir / "model.onnx"
+        cfg_path = self.cache_dir / "model.onnx.json"
+
+        for fname, dst in (("model.onnx.json", cfg_path), ("model.onnx", model_path)):
+            if not dst.is_file() or dst.stat().st_size == 0:
+                print(f"Downloading Kurdish TTS asset: {fname} ...")
+                resp = requests.get(f"{TTS_REPO_BASE}/{fname}", timeout=180, stream=True)
+                resp.raise_for_status()
+                tmp_dst = dst.with_suffix(dst.suffix + ".part")
+                with open(tmp_dst, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+                tmp_dst.replace(dst)
+
+        self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.pmap = self.cfg["phoneme_id_map"]
+        self.sample_rate = int(self.cfg["audio"]["sample_rate"])
+        self.noise_scale = float(self.cfg["inference"].get("noise_scale", 0.667))
+        self.noise_w = float(self.cfg["inference"].get("noise_w", 0.8))
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.log_severity_level = 3
+        self.session = ort.InferenceSession(
+            str(model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+        )
+        self.has_sid = any(inp.name == "sid" for inp in self.session.get_inputs())
+
+    def synthesize_line(self, text: str, length_scale: float = 1.0) -> np.ndarray:
+        norm = unicodedata.normalize("NFD", text.strip())
+        ids = [self.pmap["^"][0], 0]
+        for ch in norm:
+            if ch in self.pmap:
+                ids.append(self.pmap[ch][0])
+                ids.append(0)
+        ids.append(self.pmap["$"][0])
+
+        x = np.array([ids], dtype=np.int64)
+        xl = np.array([len(ids)], dtype=np.int64)
+        scales = np.array([self.noise_scale, float(length_scale), self.noise_w], dtype=np.float32)
+        feeds = {"input": x, "input_lengths": xl, "scales": scales}
+        if self.has_sid:
+            feeds["sid"] = np.array([0], dtype=np.int64)
+
+        audio = self.session.run(None, feeds)[0].squeeze().astype(np.float32)
+        # Trim trailing/leading near-silence cleanly
+        thresh = 0.008
+        nz = np.where(np.abs(audio) > thresh)[0]
+        if len(nz) > 0:
+            pad = int(self.sample_rate * 0.06)
+            s_idx = max(0, int(nz[0]) - pad)
+            e_idx = min(len(audio), int(nz[-1]) + pad)
+            audio = audio[s_idx:e_idx]
+        return audio
+
+    def synthesize_segments_to_fit(
+        self,
+        segments: List[str],
+        max_duration: float,
+        target_sr: int = 44100,
+    ) -> np.ndarray:
+        """Synthesize multiple Kurdish lines with clean pauses, auto-fitting inside max_duration."""
+        gaps = [0.22, 0.28]
+
+        def _render_all(lscale: float) -> np.ndarray:
+            pieces = []
+            for idx, seg in enumerate(segments):
+                pieces.append(self.synthesize_line(seg, length_scale=lscale))
+                if idx < len(segments) - 1:
+                    gap_sec = gaps[idx] if idx < len(gaps) else 0.25
+                    pieces.append(np.zeros(int(self.sample_rate * gap_sec), dtype=np.float32))
+            return np.concatenate(pieces) if pieces else np.zeros(1, dtype=np.float32)
+
+        raw = _render_all(1.0)
+        raw_sec = len(raw) / float(self.sample_rate)
+        if raw_sec > max_duration and raw_sec > 0.1:
+            # Gently speed up speaking rate (preserves natural pitch) so narration never clips
+            new_scale = max(0.75, (max_duration / raw_sec) * 0.96)
+            raw = _render_all(new_scale)
+
+        # Resample 22050 Hz -> 44100 Hz cleanly
+        if self.sample_rate != target_sr and len(raw) > 1:
+            out_len = int(round(len(raw) * target_sr / float(self.sample_rate)))
+            x_old = np.linspace(0.0, 1.0, len(raw), dtype=np.float64)
+            x_new = np.linspace(0.0, 1.0, out_len, dtype=np.float64)
+            resampled = np.interp(x_new, x_old, raw).astype(np.float32)
+        else:
+            resampled = raw
+
+        # Normalize speech loudness clearly above background music
+        peak = float(np.max(np.abs(resampled))) if len(resampled) else 0.0
+        if peak > 1e-4:
+            resampled = resampled * (0.88 / peak)
+        return resampled
+
+
+def load_kurdish_tts(enabled: bool = True, cache_dir: Path = TTS_CACHE_DIR) -> Optional[KurdishTTSEngine]:
+    if not enabled:
+        return None
+    try:
+        return KurdishTTSEngine(cache_dir=cache_dir)
+    except Exception as exc:
+        print(f"WARNING: Kurdish TTS unavailable ({exc}). Continuing with music + SFX only.")
+        return None
+
+
+def add_number_entrance_sfx(
+    left: np.ndarray,
+    right: np.ndarray,
+    start_sec: float,
+    sample_rate: int = 44100,
+) -> None:
+    """Mix a crisp cinematic Whoosh + Sparkling Chime Pop SFX when the phone number arrives."""
+    n_total = len(left)
+    start_idx = int(round(start_sec * sample_rate))
+    if start_idx >= n_total:
+        return
+
+    # 1. Smooth rising air-whoosh (0.28s)
+    w_len = int(round(0.28 * sample_rate))
+    w_end = min(n_total, start_idx + w_len)
+    if w_end > start_idx:
+        wl = w_end - start_idx
+        tw = np.arange(wl, dtype=np.float32) / float(sample_rate)
+        rng = np.random.default_rng(7701)
+        noise = rng.standard_normal(wl).astype(np.float32)
+        # Smooth bell-shaped whoosh envelope + rising sweep tone
+        w_env = np.sin(np.pi * (tw / 0.28)) ** 1.6
+        # Band-limited airy swoosh via smoothed noise + rising harmonic glide (220Hz -> 980Hz)
+        kernel = np.ones(9, dtype=np.float32) / 9.0
+        smooth_n = np.convolve(noise, kernel, mode="same")
+        sweep_phase = 2.0 * np.pi * (220.0 * tw + 1350.0 * (tw ** 2))
+        whoosh = (smooth_n * 0.45 + np.sin(sweep_phase) * 0.22) * w_env * 0.46
+        # Subtle stereo pan sweep (left -> right)
+        pan = np.linspace(0.35, 0.65, wl, dtype=np.float32)
+        left[start_idx:w_end] += whoosh * (1.0 - pan * 0.4)
+        right[start_idx:w_end] += whoosh * (0.6 + pan * 0.4)
+
+    # 2. Bright luxury crystal pop/chime hit at peak of arrival (+0.14s)
+    c_start = start_idx + int(round(0.14 * sample_rate))
+    c_len = int(round(0.45 * sample_rate))
+    c_end = min(n_total, c_start + c_len)
+    if c_end > c_start:
+        cl = c_end - c_start
+        tc = np.arange(cl, dtype=np.float32) / float(sample_rate)
+        attack = np.clip(tc / 0.004, 0.0, 1.0)
+        # Crisp pop body (380 -> 140 Hz) + bright shimmering bell chord (C6, G6, E7)
+        pop_phase = 2.0 * np.pi * (140.0 * tc + (240.0 / 35.0) * (1.0 - np.exp(-35.0 * tc)))
+        pop = np.sin(pop_phase) * np.exp(-tc * 34.0) * 0.34
+        chime = (
+            np.sin(2.0 * np.pi * 1046.5 * tc) * np.exp(-tc * 9.5) * 0.22
+            + np.sin(2.0 * np.pi * 1568.0 * tc) * np.exp(-tc * 11.5) * 0.16
+            + np.sin(2.0 * np.pi * 2637.0 * tc) * np.exp(-tc * 15.0) * 0.08
+        )
+        hit = (pop + chime) * attack
+        left[c_start:c_end] += hit
+        right[c_start:c_end] += hit
+
+
+def add_price_pop_sfx(
+    left: np.ndarray,
+    right: np.ndarray,
+    start_sec: float,
+    sample_rate: int = 44100,
+) -> None:
+    """Subtle bright notification sparkle when the price pill appears."""
+    n_total = len(left)
+    start_idx = int(round(start_sec * sample_rate))
+    c_len = int(round(0.26 * sample_rate))
+    c_end = min(n_total, start_idx + c_len)
+    if c_end <= start_idx:
+        return
+    tc = np.arange(c_end - start_idx, dtype=np.float32) / float(sample_rate)
+    env = np.clip(tc / 0.005, 0.0, 1.0) * np.exp(-tc * 14.0)
+    spark = (
+        np.sin(2.0 * np.pi * 1318.5 * tc) * 0.14
+        + np.sin(2.0 * np.pi * 1975.5 * tc) * 0.10
+    ) * env
+    left[start_idx:c_end] += spark
+    right[start_idx:c_end] += spark
+
+
+def decode_custom_music_pcm(
+    music_path: Path,
+    duration: float,
+    ffmpeg_bin: str,
+    sample_rate: int = 44100,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Decode custom MP3/WAV/M4A looped to exact duration into stereo float32 arrays."""
+    cmd = [
+        ffmpeg_bin,
+        "-loglevel",
+        "error",
+        "-stream_loop",
+        "-1",
+        "-i",
+        str(music_path),
+        "-t",
+        f"{duration:.3f}",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "2",
+        "-f",
+        "f32le",
+        "-",
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    n_samples = int(round(duration * sample_rate))
+    pcm = np.frombuffer(res.stdout, dtype="<f4")
+    if len(pcm) < n_samples * 2:
+        padded = np.zeros(n_samples * 2, dtype=np.float32)
+        padded[: len(pcm)] = pcm
+        pcm = padded
+    else:
+        pcm = pcm[: n_samples * 2]
+    stereo = pcm.reshape(-1, 2)
+    return stereo[:, 0].copy(), stereo[:, 1].copy()
+
+
+def build_final_audio_wav(
+    entry: PhoneEntry,
+    theme_key: str,
+    duration: float,
+    out_wav: Path,
+    ffmpeg_bin: str,
+    music_path: Optional[Path] = None,
+    tts_engine: Optional[KurdishTTSEngine] = None,
+    sample_rate: int = 44100,
+) -> None:
+    """
+    Build the complete 44.1kHz stereo audio track:
+    - Background music (custom MP3 or built-in copyright-free beat)
+    - Smooth sidechain ducking whenever the Kurdish voice speaks
+    - Crisp Whoosh + Pop SFX right as the phone number arrives (0.48s)
+    - Kurdish Sorani TTS reading the phone number, price, and closing message
+    """
+    n_samples = int(round(duration * sample_rate))
+
+    if music_path is not None:
+        bg_l, bg_r = decode_custom_music_pcm(music_path, duration, ffmpeg_bin, sample_rate)
+    else:
+        bg_l, bg_r = synthesize_theme_music_stereo(theme_key, duration, sample_rate)
+
+    # Prepare voice track
+    voice_track = np.zeros(n_samples, dtype=np.float32)
+    voice_start_sec = 0.72
+    if tts_engine is not None:
+        segments = build_kurdish_narration_segments(entry)
+        max_speech_sec = max(3.0, duration - voice_start_sec - 0.45)
+        speech = tts_engine.synthesize_segments_to_fit(
+            segments, max_duration=max_speech_sec, target_sr=sample_rate
+        )
+        vs = int(round(voice_start_sec * sample_rate))
+        ve = min(n_samples, vs + len(speech))
+        if ve > vs:
+            voice_track[vs:ve] = speech[: ve - vs]
+
+    # Smooth sidechain ducking envelope (lowers background music cleanly during speech)
+    if tts_engine is not None and float(np.max(np.abs(voice_track))) > 0.01:
+        active = (np.abs(voice_track) > 0.025).astype(np.float32)
+        win = int(sample_rate * 0.35)
+        # Fast smoothed speech activity using cumulative sum
+        csum = np.cumsum(np.pad(active, (win // 2, win - win // 2)))
+        smooth_act = np.clip((csum[win:] - csum[:-win]) / float(win) * 4.0, 0.0, 1.0)
+        duck_gain = 0.56 - 0.34 * smooth_act  # 0.56 in intro/outro, 0.22 while voice speaks
+    else:
+        duck_gain = np.full(n_samples, 0.85, dtype=np.float32)
+
+    mix_l = bg_l * duck_gain
+    mix_r = bg_r * duck_gain
+
+    # Add Whoosh + Pop SFX synced to phone number entrance (0.48s) & subtle price pop (0.95s)
+    add_number_entrance_sfx(mix_l, mix_r, start_sec=0.48, sample_rate=sample_rate)
+    add_price_pop_sfx(mix_l, mix_r, start_sec=0.95, sample_rate=sample_rate)
+
+    # Layer crystal-clear Kurdish voice centered in stereo field
+    mix_l += voice_track * 0.98
+    mix_r += voice_track * 0.98
+
+    # Master fade-in (0.35s), fade-out (0.85s), and warm soft limiter
+    t_all = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
+    master_env = np.clip(t_all / 0.35, 0.0, 1.0) * np.clip((duration - t_all) / 0.85, 0.0, 1.0)
+    mix_l = np.tanh(mix_l * 1.15) * master_env * 0.94
+    mix_r = np.tanh(mix_r * 1.15) * master_env * 0.94
+
+    stereo = np.stack([mix_l, mix_r], axis=1)
+    pcm16 = np.clip(stereo * 32767.0, -32768, 32767).astype("<i2")
+
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16.tobytes())
+
+
+# ---------------------------------------------------------------------------
 # FFmpeg Resolution & Encoding
 # ---------------------------------------------------------------------------
 def resolve_ffmpeg() -> str:
@@ -1113,6 +1712,8 @@ def render_video(
     video_index: int,
     duration: float = DURATION_SECONDS,
     fps: int = FPS,
+    music_path: Optional[Path] = None,
+    tts_engine: Optional[KurdishTTSEngine] = None,
     preview_frame_path: Optional[Path] = None,
 ) -> None:
     """Render a single 1080x1920 vertical promo video using Pillow + FFmpeg."""
@@ -1159,6 +1760,20 @@ def render_video(
     preview_idx = int(total_frames * 0.55)
     ffmpeg_bin = resolve_ffmpeg()
 
+    # Build unified 44.1kHz stereo audio (music + smooth ducking + entrance SFX + Kurdish voice)
+    fd, tmp_name = tempfile.mkstemp(prefix="zana_audio_", suffix=".wav")
+    os.close(fd)
+    temp_wav: Optional[Path] = Path(tmp_name)
+    build_final_audio_wav(
+        entry=entry,
+        theme_key=theme.key,
+        duration=duration,
+        out_wav=temp_wav,
+        ffmpeg_bin=ffmpeg_bin,
+        music_path=music_path,
+        tts_engine=tts_engine,
+    )
+
     cmd = [
         ffmpeg_bin,
         "-y",
@@ -1176,10 +1791,12 @@ def render_video(
         str(fps),
         "-i",
         "-",
-        "-f",
-        "lavfi",
         "-i",
-        "anullsrc=channel_layout=stereo:sample_rate=44100",
+        str(temp_wav),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
         "-shortest",
         "-c:v",
         "libx264",
@@ -1192,7 +1809,9 @@ def render_video(
         "-c:a",
         "aac",
         "-b:a",
-        "64k",
+        "192k",
+        "-ar",
+        "44100",
         "-movflags",
         "+faststart",
         str(output_path),
@@ -1405,6 +2024,11 @@ def render_video(
         proc.stdin.close()
         stderr_data = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
         ret = proc.wait()
+        if temp_wav and temp_wav.exists():
+            try:
+                temp_wav.unlink()
+            except OSError:
+                pass
         if ret != 0:
             raise RuntimeError(f"FFmpeg failed (code {ret}): {stderr_data}")
 
@@ -1445,6 +2069,9 @@ def main() -> int:
     parser.add_argument("--fps", type=int, default=FPS, help="Frames per second")
     parser.add_argument("--logo", default=None, help="Path to logo image (default: logo.jpg)")
     parser.add_argument("--font", default=None, help="Path to Kurdish TrueType font (default: font.ttf)")
+    parser.add_argument("--music", default=None, help="Optional MP3/WAV file or folder of music tracks")
+    parser.add_argument("--no-tts", action="store_true", help="Disable Kurdish TTS voiceover")
+    parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
     parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible selection")
     parser.add_argument("--save-previews", action="store_true", help="Save a mid-video PNG preview for each video")
@@ -1468,9 +2095,22 @@ def main() -> int:
         raise RuntimeError("No valid phone number + price rows found in Google Sheet.")
     print(f"Loaded {len(entries)} valid numbers from sheet.")
 
+    music_files = discover_music_files(args.music)
+    if music_files:
+        print(f"Audio mode: Custom music ({len(music_files)} track(s) found) + SFX")
+    else:
+        print("Audio mode: Built-in copyright-free theme promo beats + SFX")
+
+    tts_engine = load_kurdish_tts(enabled=not args.no_tts, cache_dir=Path(args.tts_cache))
+    if tts_engine is not None:
+        print("Voiceover: Sorani Kurdish Neural TTS (Vekol ONNX) active")
+
     rng = random.Random(args.seed)
     count = min(args.count, len(entries))
     selected = rng.sample(entries, count)
+
+    if music_files:
+        rng.shuffle(music_files)
 
     # Shuffle theme order slightly or use all 5 distinct themes cleanly
     themes = THEMES[:]
@@ -1489,9 +2129,12 @@ def main() -> int:
         out_path = out_dir / filename
         preview_path = (out_dir / f"preview_v{idx}_{theme.key}.png") if args.save_previews else None
 
+        track_path = music_files[(idx - 1) % len(music_files)] if music_files else None
+        audio_label = track_path.name if track_path else f"Built-in ({theme.key})"
         print(
             f"[{idx}/{count}] Rendering {filename} | "
-            f"Number: {entry.phone_display} | Price: {entry.price_iqd:,} IQD | Theme: {theme.name}"
+            f"Number: {entry.phone_display} | Price: {entry.price_iqd:,} IQD | "
+            f"Theme: {theme.name} | Audio: {audio_label}"
         )
         render_video(
             entry=entry,
@@ -1502,6 +2145,8 @@ def main() -> int:
             video_index=idx,
             duration=args.duration,
             fps=args.fps,
+            music_path=track_path,
+            tts_engine=tts_engine,
             preview_frame_path=preview_path,
         )
         size_mb = out_path.stat().st_size / (1024 * 1024)
