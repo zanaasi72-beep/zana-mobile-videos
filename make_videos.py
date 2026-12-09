@@ -49,6 +49,7 @@ BOTTOM_DELIVERY = "گەیاندنی خێرا بۆ هەموو کوردستان"
 VOICE_OUTRO_KURDISH = "بریکارمان هەیە لە هەموو کوردستان، لەسەر ناوی خۆت تۆماری دەکەین."
 
 TTS_REPO_BASE = "https://huggingface.co/RevgeAI/vekol-tts-ckb-edge/resolve/main"
+F5_TTS_REPO_BASE = "https://huggingface.co/Phoonnx/f5tts-ckb-openbible-graphemes/resolve/main"
 TTS_CACHE_DIR = Path(".tts_cache")
 
 KURDISTAN_TZ = timezone(timedelta(hours=3))
@@ -1722,6 +1723,206 @@ class KurdishTTSEngine:
         return resampled
 
 
+class KurdishF5VoiceCloner:
+    """
+    Zero-shot Central Kurdish (Sorani) voice cloner using Phoonnx F5-TTS ONNX.
+    Clones the exact deep studio voice of `outro.mp3` to read every phone number
+    (naturally: 80 80 -> 'هەشتا، هەشتا') and price in the exact same voice!
+    Uses FP32 F5_Preprocess & F5_Decode (Vocos) for crystal-clear static-free audio
+    paired with int8 DiT (`model_int8.onnx`) for fast CPU execution.
+    """
+
+    def __init__(
+        self,
+        ref_audio_path: Path,
+        ffmpeg_bin: str,
+        ref_text: str = VOICE_OUTRO_KURDISH,
+        cache_dir: Path = TTS_CACHE_DIR,
+        nfe: int = 20,
+    ) -> None:
+        from phoonnx.config import SpeakerReference, SynthesisConfig
+        from phoonnx.voice import TTSVoice
+
+        self._SpeakerReference = SpeakerReference
+        self._SynthesisConfig = SynthesisConfig
+
+        f5_dir = Path(cache_dir) / "f5_ckb"
+        f5_dir.mkdir(parents=True, exist_ok=True)
+
+        downloads = [
+            ("config.json", "config.json"),
+            ("vocab.txt", "vocab.txt"),
+            ("F5_Preprocess.onnx", "F5_Preprocess.onnx"),
+            ("F5_Decode.onnx", "F5_Decode.onnx"),
+            ("model_int8.onnx", "model.onnx"),
+        ]
+        for src_fn, dst_fn in downloads:
+            dst = f5_dir / dst_fn
+            if not dst.is_file() or dst.stat().st_size == 0:
+                print(f"Downloading Kurdish voice-cloning asset: {src_fn} ...")
+                resp = requests.get(f"{F5_TTS_REPO_BASE}/{src_fn}", timeout=300, stream=True)
+                resp.raise_for_status()
+                tmp = dst.with_suffix(dst.suffix + ".part")
+                with open(tmp, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=1024 * 512):
+                        if chunk:
+                            f.write(chunk)
+                tmp.replace(dst)
+
+        # Write runtime config with absolute paths and clean NFE setting
+        cfg_src = f5_dir / "config.json"
+        cfg_run = f5_dir / "config_runtime.json"
+        cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
+        cfg["engine_params"]["preprocess_path"] = str((f5_dir / "F5_Preprocess.onnx").resolve())
+        cfg["engine_params"]["decode_path"] = str((f5_dir / "F5_Decode.onnx").resolve())
+        cfg["inference"]["nfe"] = int(nfe)
+        cfg["engine_params"]["nfe"] = int(nfe)
+        cfg_run.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+
+        # Convert reference voice (outro.mp3) once to clean 24kHz mono WAV
+        ref_wav = f5_dir / "ref_outro_24k.wav"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(ref_audio_path),
+                "-ar",
+                "24000",
+                "-ac",
+                "1",
+                str(ref_wav),
+            ],
+            check=True,
+        )
+
+        self.sample_rate = 24000
+        self.ref = SpeakerReference(audio=str(ref_wav.resolve()), text=ref_text)
+        self.voice = TTSVoice.load(model_path=str((f5_dir / "model.onnx").resolve()), config_path=str(cfg_run.resolve()))
+
+    def synthesize_cloned(self, text: str, target_sr: int = 44100) -> np.ndarray:
+        """Synthesize Sorani Kurdish text cloned in the exact speaker voice of `outro.mp3`."""
+        fd, tmp_wav = tempfile.mkstemp(prefix="zana_f5_", suffix=".wav")
+        os.close(fd)
+        tmp_p = Path(tmp_wav)
+        try:
+            syn_cfg = self._SynthesisConfig(reference=self.ref)
+            with wave.open(str(tmp_p), "wb") as wf:
+                self.voice.synthesize_wav(text.strip(), wf, syn_config=syn_cfg)
+            with wave.open(str(tmp_p), "rb") as wf:
+                sr_in = wf.getframerate()
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+
+        if sr_in != target_sr and len(pcm) > 1:
+            out_len = int(round(len(pcm) * target_sr / float(sr_in)))
+            pcm = np.interp(
+                np.linspace(0.0, 1.0, out_len, dtype=np.float64),
+                np.linspace(0.0, 1.0, len(pcm), dtype=np.float64),
+                pcm,
+            ).astype(np.float32)
+
+        return trim_and_normalize_voice_clip(pcm, sample_rate=target_sr, trim_silence=True)
+
+
+def load_kurdish_voice_cloner(
+    outro_voice_path: Optional[Path],
+    ffmpeg_bin: str,
+    cache_dir: Path = TTS_CACHE_DIR,
+) -> Optional[KurdishF5VoiceCloner]:
+    if outro_voice_path is None:
+        return None
+    try:
+        return KurdishF5VoiceCloner(
+            ref_audio_path=outro_voice_path,
+            ffmpeg_bin=ffmpeg_bin,
+            cache_dir=cache_dir,
+        )
+    except Exception as exc:
+        print(f"WARNING: Kurdish F5 voice cloning unavailable ({exc}). Falling back to Vekol TTS.")
+        return None
+
+
+def build_natural_kurdish_phone_groups(groups: List[str]) -> List[str]:
+    """
+    Convert phone number groups into 100% authentic natural Sorani Kurdish words:
+    e.g. 0770 -> 'سفر حەوت حەوت سفر', 487 -> 'چوار سەد و هەشتا و حەوت', 80 -> 'هەشتا', 40 -> 'چل'.
+    """
+    spoken: List[str] = []
+    for idx, g in enumerate(groups):
+        if idx == 0 or g.startswith("0") or len(g) == 1:
+            spoken.append(digits_to_kurdish(g))
+        elif len(g) in (2, 3):
+            spoken.append(number_to_kurdish(int(g)))
+        elif len(g) == 4 and int(g) % 1000 == 0:
+            spoken.append(number_to_kurdish(int(g)))
+        else:
+            spoken.append(digits_to_kurdish(g))
+    return spoken
+
+
+def format_f5_phone_sentence(spoken_groups: List[str]) -> str:
+    """Join spoken Kurdish groups with commas + trailing period for clean single-pass F5-TTS."""
+    if not spoken_groups:
+        return ""
+    return "، ".join(spoken_groups) + "."
+
+
+def align_group_windows_by_energy(
+    audio: np.ndarray,
+    spoken_groups: List[str],
+    start_offset_sec: float,
+    sample_rate: int = 44100,
+) -> List[Tuple[float, float]]:
+    """
+    Lock visual group reveal timestamps (`0770` -> `487` -> `80` -> `80`) onto the actual
+    low-energy silence pauses inside the synthesized waveform!
+    """
+    total_sec = len(audio) / float(sample_rate)
+    if not spoken_groups or total_sec <= 0.1:
+        return []
+    if len(spoken_groups) == 1:
+        return [(start_offset_sec, start_offset_sec + total_sec)]
+
+    weights = [max(3, len(s.replace(" ", ""))) for s in spoken_groups]
+    w_sum = float(sum(weights))
+
+    # Compute smooth short-time RMS energy (30ms window)
+    win = max(1, int(round(0.03 * sample_rate)))
+    sq = audio.astype(np.float64) ** 2
+    csum = np.cumsum(np.pad(sq, (win // 2, win - win // 2)))
+    rms = np.sqrt(np.maximum(0.0, (csum[win:] - csum[:-win]) / float(win)))
+
+    cuts = [0.0]
+    cum_w = 0.0
+    for w in weights[:-1]:
+        cum_w += w
+        est_sec = total_sec * (cum_w / w_sum)
+        # Search ±0.32s around proportional estimate for the quietest inter-group valley
+        lo = max(cuts[-1] + 0.25, est_sec - 0.32)
+        hi = min(total_sec - 0.25, est_sec + 0.32)
+        lo_i = int(round(lo * sample_rate))
+        hi_i = int(round(hi * sample_rate))
+        if hi_i > lo_i + 10:
+            valley_i = lo_i + int(np.argmin(rms[lo_i:hi_i]))
+            cuts.append(valley_i / float(sample_rate))
+        else:
+            cuts.append(est_sec)
+    cuts.append(total_sec)
+
+    windows: List[Tuple[float, float]] = []
+    for a, b in zip(cuts, cuts[1:]):
+        windows.append((start_offset_sec + a, start_offset_sec + b))
+    return windows
+
+
 def load_kurdish_tts(enabled: bool = True, cache_dir: Path = TTS_CACHE_DIR) -> Optional[KurdishTTSEngine]:
     if not enabled:
         return None
@@ -2141,6 +2342,7 @@ def build_final_audio_wav(
     ffmpeg_bin: str,
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
+    voice_cloner: Optional[KurdishF5VoiceCloner] = None,
     voice_mode: str = "synced",
     outro_voice_path: Optional[Path] = None,
     human_digit_clips: Optional[dict] = None,
@@ -2178,8 +2380,44 @@ def build_final_audio_wav(
     voice_start_sec = 0.85
     available_sec = max(3.2, outro_start_sec - voice_start_sec - 0.35)
 
+    # 2A-0. ZERO-SHOT CLONED VOICE (`outro.mp3` speaker via Kurdish F5-TTS!) -> exact same voice throughout!
+    if voice_cloner is not None and voice_mode in ("synced", "full") and not (human_digit_clips and len(human_digit_clips) == 10):
+        spoken_groups = build_natural_kurdish_phone_groups(groups)
+        phone_sentence = format_f5_phone_sentence(spoken_groups)
+        price_sentence = price_to_kurdish_spoken(entry.price_iqd).rstrip(".")
+
+        phone_wav = voice_cloner.synthesize_cloned(phone_sentence, target_sr=sample_rate)
+        price_wav = voice_cloner.synthesize_cloned(price_sentence, target_sr=sample_rate)
+
+        gap_before_price = 0.28
+        raw_total = (len(phone_wav) + len(price_wav)) / float(sample_rate) + gap_before_price
+        if raw_total > available_sec and available_sec > 2.0:
+            tempo = min(1.38, (raw_total / available_sec) * 1.03)
+            phone_wav = time_stretch_mono_atempo(phone_wav, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate)
+            price_wav = time_stretch_mono_atempo(price_wav, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate)
+            gap_before_price = 0.20
+
+        limit_idx = int(round((outro_start_sec - 0.14) * sample_rate))
+        ps = int(round(voice_start_sec * sample_rate))
+        pe = min(limit_idx, ps + len(phone_wav))
+        if pe > ps:
+            voice_track[ps:pe] += phone_wav[: pe - ps]
+
+        group_windows = align_group_windows_by_energy(
+            phone_wav[: max(1, pe - ps)],
+            spoken_groups,
+            start_offset_sec=voice_start_sec,
+            sample_rate=sample_rate,
+        )
+
+        price_start_sec = min(outro_start_sec - 0.65, (pe / float(sample_rate)) + gap_before_price)
+        prs = int(round(price_start_sec * sample_rate))
+        pre = min(limit_idx, prs + len(price_wav))
+        if pre > prs:
+            voice_track[prs:pre] += price_wav[: pre - prs]
+
     # 2A. Optional human 0.mp3..9.mp3 clips (if ever provided) -> synced per group
-    if human_digit_clips and len(human_digit_clips) == 10:
+    elif human_digit_clips and len(human_digit_clips) == 10:
         group_arrays: List[np.ndarray] = []
         for grp in groups:
             pieces = []
@@ -2383,7 +2621,8 @@ def render_video(
     fps: int = FPS,
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
-    voice_mode: str = "none",
+    voice_cloner: Optional[KurdishF5VoiceCloner] = None,
+    voice_mode: str = "synced",
     outro_voice_path: Optional[Path] = None,
     human_digit_clips: Optional[dict] = None,
     human_intro_clip: Optional[np.ndarray] = None,
@@ -2460,6 +2699,7 @@ def render_video(
         ffmpeg_bin=ffmpeg_bin,
         music_path=music_path,
         tts_engine=tts_engine,
+        voice_cloner=voice_cloner,
         voice_mode=voice_mode,
         outro_voice_path=outro_voice_path,
         human_digit_clips=human_digit_clips,
@@ -2874,13 +3114,22 @@ def main() -> int:
         print(f"NOTE: Found {len(digit_files)}/10 digit clips (missing: {', '.join(missing)}). Need all 0-9 to read numbers.")
 
     tts_engine: Optional[KurdishTTSEngine] = None
+    voice_cloner: Optional[KurdishF5VoiceCloner] = None
     if outro_voice is not None:
-        print(f"Outro voice: Custom human recording ({outro_voice})")
-    if human_digit_clips is None and args.voice_mode in ("synced", "outro", "full"):
+        print(f"Outro voice: Custom studio recording ({outro_voice})")
+    if human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
+        voice_cloner = load_kurdish_voice_cloner(
+            outro_voice_path=outro_voice,
+            ffmpeg_bin=ffmpeg_bin,
+            cache_dir=Path(args.tts_cache),
+        )
+        if voice_cloner is not None:
+            print(f"Voiceover: Kurdish F5-TTS Zero-Shot Voice Cloning active (matching '{outro_voice.name}'!)")
+    if human_digit_clips is None and voice_cloner is None and args.voice_mode in ("synced", "outro", "full"):
         tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
         if tts_engine is not None:
-            print(f"Voiceover: Studio-EQ Sorani Kurdish TTS active (mode={args.voice_mode})")
-    elif human_digit_clips is None and outro_voice is None:
+            print(f"Voiceover: Studio-EQ Sorani Kurdish TTS fallback active (mode={args.voice_mode})")
+    elif human_digit_clips is None and voice_cloner is None and outro_voice is None:
         print("Voiceover: Off (clean music + entrance SFX)")
 
     rng = random.Random(args.seed)
@@ -2926,6 +3175,7 @@ def main() -> int:
             fps=args.fps,
             music_path=track_path,
             tts_engine=tts_engine,
+            voice_cloner=voice_cloner,
             voice_mode=args.voice_mode,
             outro_voice_path=outro_voice,
             human_digit_clips=human_digit_clips,
