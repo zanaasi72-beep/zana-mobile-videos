@@ -9,7 +9,7 @@ on:
 jobs:
   generate-videos:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -31,12 +31,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install --pre phoonnx
 
-      - name: Cache Kurdish TTS voice model
+      - name: Cache Kurdish voice cloning models
         uses: actions/cache@v4
         with:
           path: .tts_cache
-          key: kurdish-tts-vekol-v1
+          key: kurdish-f5tts-ckb-v1
 
       - name: Get Kurdistan date
         id: date
