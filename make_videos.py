@@ -184,6 +184,12 @@ class PhoneEntry:
     phone_display: str
     price_iqd: int
     section_col: int = 0
+    top_note: str = ""
+
+    @property
+    def groups(self) -> List[str]:
+        parts = [re.sub(r"\D", "", g) for g in re.split(r"[\s\-]+", self.phone_display.strip())]
+        return [p for p in parts if p]
 
     @property
     def price_display(self) -> str:
@@ -193,6 +199,13 @@ class PhoneEntry:
         else:
             num_str = f"{thousands:g}"
         return f"{num_str} هەزار"
+
+
+@dataclass
+class AudioTimeline:
+    group_windows: List[Tuple[float, float]]  # (start_sec, end_sec) for each phone number group
+    price_start_sec: float
+    outro_start_sec: float
 
 
 @dataclass
@@ -344,14 +357,68 @@ def parse_price_iqd(raw: str) -> Optional[int]:
     return int(round(val * 1000))
 
 
+def clean_sheet_note(raw: str) -> str:
+    """Clean a note cell from Google Sheet (col+2 or header) for crisp Kurdish rendering."""
+    if not raw:
+        return ""
+    text = BIDI_CONTROL_RE.sub("", raw)
+    # Normalize Arabic variants to Sorani Kurdish letters so Kurdish fonts render zero tofu
+    text = text.replace("ك", "ک").replace("ي", "ی").replace("ى", "ی").replace("ة", "ە")
+    # Remove decorative symbols/checkmarks and stretched tatweels
+    text = re.sub(r"[✔✅✓⭐★☆•🔥💎⚡📱]+", " ", text)
+    text = re.sub(r"ـ+", "", text)
+    # Collapse newlines cleanly
+    lines = [ln.strip(" -–—•.") for ln in text.splitlines() if ln.strip(" -–—•.")]
+    if not lines:
+        return ""
+    joined = " - ".join(lines)
+    joined = re.sub(r"\s+", " ", joined).strip(" -–—.")
+    # Ignore pure numbers/punctuation or overly long multi-sentence disclaimers
+    letters = re.findall(r"[\u0600-\u06FFA-Za-z]", joined)
+    if len(letters) < 3 or len(joined) > 46:
+        return ""
+    return joined
+
+
+def derive_top_note(note_raw: str, header_raw: str) -> str:
+    """Choose the best top highlight badge from the row's col+2 note or section header."""
+    note = clean_sheet_note(note_raw)
+    hdr = clean_sheet_note(header_raw)
+
+    # If col+2 has a specific descriptive note (e.g. "کۆدە نایابەکەی هەولێر", "فوول تایبەت VIP")
+    if note and note not in ("تایبەت", "تایبه ت") and "کەپسن" not in note:
+        return note
+
+    # Otherwise map meaningful section headers cleanly
+    hdr_lower = hdr.lower()
+    if "سلێمانی" in hdr:
+        return "کۆدە نایابەکەی سلێمانی"
+    if "کەرکوک" in hdr or "كەركوك" in hdr:
+        return "کۆدە نایابەکەی کەرکوک"
+    if "هەولێر" in hdr:
+        return "کۆدە نایابەکەی هەولێر"
+    if "vip" in hdr_lower:
+        return "ژمارەی VIP ی ئاسیاسێڵ"
+    if "جووت" in hdr:
+        return "ژمارەی جووتی ئاسیاسێڵ"
+    if "موال" in hdr:
+        return "ژمارەی موالیدی ئاسیاسێڵ"
+    if "برۆنزی" in hdr:
+        return "ژمارەی برۆنزی ئاسیاسێڵ"
+    if note == "تایبەت":
+        return "ژمارەی تایبەتی ئاسیاسێڵ"
+    return ""
+
+
 def fetch_sheet_entries(sheet_id: str = SHEET_ID) -> List[PhoneEntry]:
-    """Scan ALL columns across the Google Sheet for (mobile number, price) pairs."""
+    """Scan ALL columns across the Google Sheet for (mobile number, price, optional note) tuples."""
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
     resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     resp.encoding = "utf-8"
 
     rows = list(csv.reader(io.StringIO(resp.text)))
+    headers = rows[0] if rows else []
     entries: List[PhoneEntry] = []
     seen_digits = set()
 
@@ -365,8 +432,16 @@ def fetch_sheet_entries(sheet_id: str = SHEET_ID) -> List[PhoneEntry]:
                     digits_key = re.sub(r"\D", "", phone)
                     if digits_key not in seen_digits:
                         seen_digits.add(digits_key)
+                        note_raw = row[col + 2] if col + 2 < len(row) else ""
+                        hdr_raw = headers[col] if col < len(headers) else ""
+                        top_note = derive_top_note(note_raw, hdr_raw)
                         entries.append(
-                            PhoneEntry(phone_display=phone, price_iqd=price_iqd, section_col=col)
+                            PhoneEntry(
+                                phone_display=phone,
+                                price_iqd=price_iqd,
+                                section_col=col,
+                                top_note=top_note,
+                            )
                         )
                     col += 2
                     continue
@@ -690,13 +765,89 @@ def build_brand_layer(font_path: str, theme: ThemeConfig) -> Image.Image:
     return layer
 
 
-def build_headline_layer(font_path: str, theme: ThemeConfig) -> Image.Image:
-    w, h = 980, 220
+def draw_star_icon(draw: ImageDraw.ImageDraw, cx: int, cy: int, outer_r: int, color: Tuple[int, int, int]) -> None:
+    """Draw a crisp 5-point vector star (no emoji font dependency)."""
+    inner_r = outer_r * 0.44
+    pts = []
+    for i in range(10):
+        ang = -math.pi / 2 + i * (math.pi / 5)
+        r = outer_r if i % 2 == 0 else inner_r
+        pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r))
+    draw.polygon(pts, fill=(*color, 255))
+
+
+def build_top_note_layer(note_text: str, font_path: str, theme: ThemeConfig) -> Image.Image:
+    """Build a vibrant top highlight ribbon for special sheet notes (e.g. 'کۆدە نایابەکەی هەولێر')."""
+    pill_w, pill_h = 820, 86
+    pad = 22
+    w, h = pill_w + pad * 2, pill_h + pad * 2
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    # Soft radiant glow
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle(
+        (pad, pad, pad + pill_w, pad + pill_h),
+        radius=pill_h // 2,
+        fill=(theme.accent[0], theme.accent[1], theme.accent[2], 145),
+    )
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=14))
+    layer.alpha_composite(glow)
+
+    pill = create_horizontal_pill(
+        pill_w,
+        pill_h,
+        radius=pill_h // 2,
+        c_start=theme.price_bg_start,
+        c_end=theme.price_bg_end,
+    )
+    layer.paste(pill, (pad, pad), pill)
+
+    draw = ImageDraw.Draw(layer)
+    draw.rounded_rectangle(
+        (pad + 3, pad + 3, pad + pill_w - 3, pad + pill_h - 3),
+        radius=(pill_h // 2) - 3,
+        outline=(255, 255, 255, 130),
+        width=2,
+    )
+
+    # Decorative vector stars on left & right ends
+    draw_star_icon(draw, pad + 42, pad + pill_h // 2, 13, theme.price_text)
+    draw_star_icon(draw, pad + pill_w - 42, pad + pill_h // 2, 13, theme.price_text)
+
+    # Auto-fit Kurdish note text cleanly
+    font_size = 44
+    font = load_font(font_path, font_size)
+    max_tw = pill_w - 130
+    while font_size > 26:
+        tw, _ = measure_text(draw, note_text, font, is_kurdish=True)
+        if tw <= max_tw:
+            break
+        font_size -= 2
+        font = load_font(font_path, font_size)
+
+    _, th = measure_text(draw, note_text, font, is_kurdish=True)
+    ty = int(pad + (pill_h - th) / 2 - 3)
+    draw_centered_text(
+        draw,
+        w // 2,
+        ty,
+        note_text,
+        font,
+        fill=(*theme.price_text, 255),
+        shadow_offset=(0, 2),
+        shadow_fill=(0, 0, 0, 50),
+        is_kurdish=True,
+    )
+    return layer
+
+
+def build_headline_layer(font_path: str, theme: ThemeConfig, compact: bool = False) -> Image.Image:
+    w, h = 980, (165 if compact else 220)
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    font = load_font(font_path, 56)
-    lines = wrap_kurdish_lines(TOP_HEADLINE, font, max_width=740)
-    line_gap = 22
+    font = load_font(font_path, 46 if compact else 56)
+    lines = wrap_kurdish_lines(TOP_HEADLINE, font, max_width=(860 if compact else 740))
+    line_gap = 16 if compact else 22
 
     # Measure total height for vertical centering
     heights = [measure_text(draw, ln, font, is_kurdish=True)[1] for ln in lines]
@@ -719,12 +870,15 @@ def build_headline_layer(font_path: str, theme: ThemeConfig) -> Image.Image:
     return layer
 
 
-def build_phone_card_layer(
+def build_phone_card_and_groups(
     entry: PhoneEntry,
     font_path: str,
     theme: ThemeConfig,
-) -> Tuple[Image.Image, Tuple[int, int, int, int]]:
-    """Build the central hero card with phone number. Returns (image, card_box)."""
+) -> Tuple[Image.Image, Tuple[int, int, int, int], List[dict]]:
+    """
+    Build the empty glassmorphic Hero Card + individual per-group text sprites (white & glowing accent)
+    with exact relative offsets so groups can pop in one-by-one synced to the voiceover!
+    """
     w, h = 980, 410
     pad = 24
     layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -790,33 +944,68 @@ def build_phone_card_layer(
         width=3,
     )
 
-    # Auto-fit phone number font size so long numbers never clip
+    # Auto-fit phone number font size across all groups so long numbers never clip
+    groups = entry.groups or [entry.phone_display]
+    full_str = " ".join(groups)
     max_num_w = (w - pad * 2) - 96
     font_size = 112
     num_font = load_font(font_path, font_size)
-    while font_size > 56:
-        nw, _ = measure_text(draw, entry.phone_display, num_font, is_kurdish=False)
+    while font_size > 54:
+        nw, _ = measure_text(draw, full_str, num_font, is_kurdish=False)
         if nw <= max_num_w:
             break
         font_size -= 4
         num_font = load_font(font_path, font_size)
 
-    # Phone number centered in lower-middle of card (LTR, never reversed!)
-    _, num_h = measure_text(draw, entry.phone_display, num_font, is_kurdish=False)
-    num_y = int(div_y + ((h - pad - div_y) - num_h) / 2 - 8)
-    draw_centered_text(
-        draw,
-        w // 2,
-        num_y,
-        entry.phone_display,
-        num_font,
-        fill=(*theme.text_primary, 255),
-        shadow_offset=(0, 6),
-        shadow_fill=(0, 0, 0, 190),
-        is_kurdish=False,
-    )
+    # Compute exact horizontal layout for each group relative to card center
+    space_w = max(20, int(round(draw.textlength(" ", font=num_font) * 1.15)))
+    group_widths = [measure_text(draw, g, num_font, is_kurdish=False)[0] for g in groups]
+    total_w = sum(group_widths) + space_w * max(0, len(groups) - 1)
+    _, full_h = measure_text(draw, full_str, num_font, is_kurdish=False)
+    # Center vertical offset relative to card center (h / 2)
+    num_center_y = div_y + (h - pad - div_y) / 2.0 - 4.0
+    rel_y = num_center_y - (h / 2.0)
 
-    return layer, card_box
+    cursor_x = (w - total_w) / 2.0
+    group_sprites: List[dict] = []
+
+    for g_text, gw in zip(groups, group_widths):
+        # Build crisp white sprite + radiant accent-glow sprite for active speaking highlight
+        sp_pad = 36
+        sp_w = gw + sp_pad * 2
+        sp_h = full_h + sp_pad * 2
+
+        white_img = Image.new("RGBA", (sp_w, sp_h), (0, 0, 0, 0))
+        wdraw = ImageDraw.Draw(white_img)
+        bbox = wdraw.textbbox((0, 0), g_text, font=num_font)
+        tx = int(round((sp_w - (bbox[2] - bbox[0])) / 2 - bbox[0]))
+        ty = int(round((sp_h - (bbox[3] - bbox[1])) / 2 - bbox[1]))
+        wdraw.text((tx, ty + 6), g_text, font=num_font, fill=(0, 0, 0, 195))
+        wdraw.text((tx, ty), g_text, font=num_font, fill=(*theme.text_primary, 255))
+
+        glow_img = Image.new("RGBA", (sp_w, sp_h), (0, 0, 0, 0))
+        halo = Image.new("RGBA", (sp_w, sp_h), (0, 0, 0, 0))
+        hdraw = ImageDraw.Draw(halo)
+        hdraw.text((tx, ty), g_text, font=num_font, fill=(*theme.accent, 235))
+        halo = halo.filter(ImageFilter.GaussianBlur(radius=11))
+        glow_img.alpha_composite(halo)
+        gdraw2 = ImageDraw.Draw(glow_img)
+        gdraw2.text((tx, ty + 5), g_text, font=num_font, fill=(0, 0, 0, 180))
+        gdraw2.text((tx, ty), g_text, font=num_font, fill=(*theme.accent, 255))
+
+        rel_x = (cursor_x + gw / 2.0) - (w / 2.0)
+        group_sprites.append(
+            {
+                "text": g_text,
+                "rel_x": rel_x,
+                "rel_y": rel_y,
+                "white": white_img,
+                "glow": glow_img,
+            }
+        )
+        cursor_x += gw + space_w
+
+    return layer, card_box, group_sprites
 
 
 def build_price_layer(entry: PhoneEntry, font_path: str, theme: ThemeConfig) -> Image.Image:
@@ -1454,8 +1643,9 @@ class KurdishTTSEngine:
         self.cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         self.pmap = self.cfg["phoneme_id_map"]
         self.sample_rate = int(self.cfg["audio"]["sample_rate"])
-        self.noise_scale = float(self.cfg["inference"].get("noise_scale", 0.667))
-        self.noise_w = float(self.cfg["inference"].get("noise_w", 0.8))
+        # Slightly cleaner & steadier prosody than default 0.667 / 0.80
+        self.noise_scale = 0.55
+        self.noise_w = 0.70
 
         sess_opts = ort.SessionOptions()
         sess_opts.log_severity_level = 3
@@ -1657,18 +1847,94 @@ def decode_custom_music_pcm(
 
 
 def discover_outro_voice_file() -> Optional[Path]:
-    """Auto-detect an optional human-recorded closing voice clip (e.g. outro.mp3)."""
-    for name in ("outro.mp3", "outro.wav", "outro.m4a", "voice_outro.mp3", "voice_outro.wav"):
+    """Auto-detect an optional human-recorded closing voice clip (e.g. outro.mp3 or voice/outro.mp3)."""
+    candidates = [
+        "outro.mp3", "outro.wav", "outro.m4a", "outro.ogg",
+        "voice/outro.mp3", "voice/outro.wav", "voice/outro.m4a",
+        "voice_outro.mp3", "voice_outro.wav",
+    ]
+    for name in candidates:
         p = Path(name)
         if p.is_file():
             return p
     return None
 
 
+def discover_intro_voice_file() -> Optional[Path]:
+    """Auto-detect an optional human-recorded intro voice clip (e.g. intro.mp3 or voice/intro.mp3)."""
+    for name in ("voice/intro.mp3", "voice/intro.wav", "voice/intro.m4a", "intro.mp3", "intro.wav", "intro.m4a"):
+        p = Path(name)
+        if p.is_file():
+            return p
+    return None
+
+
+def discover_human_digit_files() -> dict:
+    """
+    Auto-detect human-recorded Kurdish digit voice clips 0..9.
+    Checks both `voice/0.mp3`..`voice/9.mp3` and root `0.mp3`..`9.mp3` (plus .wav/.m4a/.aac/.ogg).
+    """
+    found: dict = {}
+    search_dirs = [Path("voice"), Path(".")]
+    for d in "0123456789":
+        for folder in search_dirs:
+            if not folder.is_dir():
+                continue
+            for ext in AUDIO_EXTENSIONS:
+                p = folder / f"{d}{ext}"
+                if p.is_file():
+                    found[d] = p
+                    break
+            if d in found:
+                break
+    return found
+
+
+def trim_and_normalize_voice_clip(
+    audio: np.ndarray,
+    sample_rate: int = 44100,
+    trim_silence: bool = True,
+) -> np.ndarray:
+    """Trim leading/trailing silence cleanly, apply micro-fades, and balance loudness."""
+    if len(audio) == 0:
+        return audio
+    out = audio.astype(np.float32, copy=True)
+    peak = float(np.max(np.abs(out)))
+    if peak < 1e-4:
+        return np.zeros(1, dtype=np.float32)
+
+    if trim_silence:
+        thresh = max(0.015, peak * 0.035)
+        nz = np.where(np.abs(out) > thresh)[0]
+        if len(nz) > 0:
+            pad_pre = int(round(0.025 * sample_rate))
+            pad_post = int(round(0.035 * sample_rate))
+            s_idx = max(0, int(nz[0]) - pad_pre)
+            e_idx = min(len(out), int(nz[-1]) + pad_post)
+            out = out[s_idx:e_idx]
+
+    # Gentle RMS loudness matching with safe peak ceiling so all digits 0-9 match evenly
+    rms = float(np.sqrt(np.mean(out ** 2))) if len(out) else 0.0
+    if rms > 1e-4:
+        target_rms = 0.22
+        gain = min(target_rms / rms, 0.88 / float(np.max(np.abs(out))))
+        out = out * gain
+
+    # Micro fade-in (10ms) and fade-out (15ms) to eliminate clicks between concatenated digits
+    fi = min(len(out) // 3, int(round(0.010 * sample_rate)))
+    fo = min(len(out) // 3, int(round(0.015 * sample_rate)))
+    if fi > 1:
+        out[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
+    if fo > 1:
+        out[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
+    return out
+
+
 def decode_audio_clip_mono(
     clip_path: Path,
     ffmpeg_bin: str,
     sample_rate: int = 44100,
+    trim_silence: bool = False,
 ) -> np.ndarray:
     """Decode a voice recording to normalized mono float32 at sample_rate."""
     cmd = [
@@ -1687,10 +1953,184 @@ def decode_audio_clip_mono(
     ]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     audio = np.frombuffer(res.stdout, dtype="<f4").copy()
-    peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+    return trim_and_normalize_voice_clip(audio, sample_rate=sample_rate, trim_silence=trim_silence)
+
+
+def time_stretch_mono_atempo(
+    audio: np.ndarray,
+    tempo: float,
+    ffmpeg_bin: str,
+    sample_rate: int = 44100,
+) -> np.ndarray:
+    """Speed up mono float32 audio slightly with FFmpeg atempo while preserving natural voice pitch."""
+    tempo = max(0.5, min(2.0, float(tempo)))
+    cmd = [
+        ffmpeg_bin,
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-i",
+        "-",
+        "-af",
+        f"atempo={tempo:.4f}",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-",
+    ]
+    res = subprocess.run(cmd, input=audio.astype("<f4").tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    return np.frombuffer(res.stdout, dtype="<f4").copy()
+
+
+def assemble_human_phone_audio(
+    phone_display: str,
+    digit_clips: dict,
+    ffmpeg_bin: str,
+    intro_clip: Optional[np.ndarray] = None,
+    max_duration: float = 7.2,
+    sample_rate: int = 44100,
+) -> np.ndarray:
+    """Concatenate human-recorded digit clips (0-9) with natural group pauses, fitting max_duration."""
+    groups = [re.sub(r"\D", "", g) for g in re.split(r"[\s\-]+", phone_display.strip())]
+    groups = [g for g in groups if g]
+    if not groups:
+        return np.zeros(1, dtype=np.float32)
+
+    def _join(intra_gap: float, group_gap: float) -> np.ndarray:
+        pieces: List[np.ndarray] = []
+        if intro_clip is not None and len(intro_clip) > 10:
+            pieces.append(intro_clip)
+            pieces.append(np.zeros(int(round(0.18 * sample_rate)), dtype=np.float32))
+        for g_idx, grp in enumerate(groups):
+            for d_idx, ch in enumerate(grp):
+                clip = digit_clips.get(ch)
+                if clip is None:
+                    continue
+                pieces.append(clip)
+                if d_idx < len(grp) - 1 and intra_gap > 0:
+                    pieces.append(np.zeros(int(round(intra_gap * sample_rate)), dtype=np.float32))
+            if g_idx < len(groups) - 1 and group_gap > 0:
+                pieces.append(np.zeros(int(round(group_gap * sample_rate)), dtype=np.float32))
+        return np.concatenate(pieces) if pieces else np.zeros(1, dtype=np.float32)
+
+    assembled = _join(intra_gap=0.045, group_gap=0.22)
+    dur = len(assembled) / float(sample_rate)
+    if dur > max_duration:
+        assembled = _join(intra_gap=0.015, group_gap=0.12)
+        dur = len(assembled) / float(sample_rate)
+    if dur > max_duration and max_duration > 1.5:
+        tempo = min(1.65, (dur / max_duration) * 1.02)
+        assembled = time_stretch_mono_atempo(assembled, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate)
+
+    return assembled
+
+
+def group_to_kurdish_spoken(group: str, is_prefix: bool) -> str:
+    """Convert one phone-number group into crisp, stable spoken Sorani Kurdish words."""
+    if is_prefix:
+        # Commas + period give Vekol TTS clean rhythm and prevent clipping the first 'س' in سفر
+        return "، ".join(KURDISH_DIGITS[ch] for ch in group if ch in KURDISH_DIGITS) + "."
+    if len(group) == 1:
+        return f"ژمارە {KURDISH_DIGITS.get(group, group)}."
+    if group.startswith("0"):
+        return "، ".join(KURDISH_DIGITS[ch] for ch in group if ch in KURDISH_DIGITS) + "."
+    if len(group) in (2, 3):
+        word = number_to_kurdish(int(group))
+        # Short single-word numbers (<7 chars like چل، سی، دە، بیست، پەنجا) are much clearer digit-by-digit
+        if len(word) < 7:
+            return " ".join(KURDISH_DIGITS[ch] for ch in group if ch in KURDISH_DIGITS) + "."
+        return word + "."
+    if len(group) == 4 and int(group) % 1000 == 0:
+        return number_to_kurdish(int(group)) + "."
+    return "، ".join(KURDISH_DIGITS[ch] for ch in group if ch in KURDISH_DIGITS) + "."
+
+
+def price_to_kurdish_spoken(price_iqd: int) -> str:
+    """Short natural Kurdish price line matching '20 هەزار' / '150 هەزار' on screen."""
+    spoken_num = number_to_kurdish(price_iqd)
+    return f"نرخی تەنها {spoken_num}ە."
+
+
+def studio_eq_voice_mono(
+    audio: np.ndarray,
+    ffmpeg_bin: str,
+    sample_rate: int = 44100,
+) -> np.ndarray:
+    """Warm broadcast-studio EQ + gentle compression so TTS matches the richness of outro.mp3."""
+    if len(audio) < 64:
+        return audio
+    filt = (
+        "highpass=f=85,"
+        "lowpass=f=7600,"
+        "equalizer=f=170:width_type=o:width=1.2:g=4.0,"
+        "equalizer=f=3000:width_type=o:width=1.4:g=2.2,"
+        "acompressor=threshold=-18dB:ratio=2.8:attack=5:release=60:makeup=2"
+    )
+    cmd = [
+        ffmpeg_bin,
+        "-loglevel",
+        "error",
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-i",
+        "-",
+        "-af",
+        filt,
+        "-f",
+        "f32le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        "1",
+        "-",
+    ]
+    res = subprocess.run(
+        cmd, input=audio.astype("<f4").tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True
+    )
+    out = np.frombuffer(res.stdout, dtype="<f4").copy()
+    peak = float(np.max(np.abs(out))) if len(out) else 0.0
     if peak > 1e-4:
-        audio = audio * (0.90 / peak)
-    return audio
+        out = out * (0.88 / peak)
+    return out
+
+
+def add_group_pop_sfx(
+    left: np.ndarray,
+    right: np.ndarray,
+    start_sec: float,
+    pitch_step: int = 0,
+    sample_rate: int = 44100,
+) -> None:
+    """Crisp soft pop/tick SFX synchronized with each phone-number group appearing on screen."""
+    n_total = len(left)
+    start_idx = int(round(start_sec * sample_rate))
+    c_len = int(round(0.18 * sample_rate))
+    c_end = min(n_total, start_idx + c_len)
+    if c_end <= start_idx:
+        return
+    tc = np.arange(c_end - start_idx, dtype=np.float32) / float(sample_rate)
+    # Subtle rising musical pitch across groups (C6 -> D6 -> E6 -> G6)
+    notes = (1046.5, 1174.7, 1318.5, 1568.0, 1760.0)
+    hz = notes[pitch_step % len(notes)]
+    attack = np.clip(tc / 0.004, 0.0, 1.0)
+    pop_phase = 2.0 * np.pi * (150.0 * tc + (210.0 / 40.0) * (1.0 - np.exp(-40.0 * tc)))
+    pop = np.sin(pop_phase) * np.exp(-tc * 38.0) * 0.22
+    sparkle = np.sin(2.0 * np.pi * hz * tc) * np.exp(-tc * 18.0) * 0.14
+    hit = (pop + sparkle) * attack
+    left[start_idx:c_end] += hit
+    right[start_idx:c_end] += hit
 
 
 def build_final_audio_wav(
@@ -1701,54 +2141,167 @@ def build_final_audio_wav(
     ffmpeg_bin: str,
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
-    voice_mode: str = "none",
+    voice_mode: str = "synced",
     outro_voice_path: Optional[Path] = None,
+    human_digit_clips: Optional[dict] = None,
+    human_intro_clip: Optional[np.ndarray] = None,
     sample_rate: int = 44100,
-) -> None:
+) -> AudioTimeline:
     """
-    Build the complete 44.1kHz stereo audio track:
-    - Background music (custom MP3 or built-in copyright-free beat)
-    - Crisp Whoosh + Pop SFX right as the phone number arrives (0.48s) & price pop (0.95s)
-    - Optional real human outro recording (`outro.mp3`) OR optional Kurdish TTS (`outro` / `full`)
-    - Smooth sidechain ducking whenever any voice plays
+    Build the complete 44.1kHz stereo audio track AND return exact AudioTimeline
+    so every phone number group (e.g. 0770 -> 445 -> 29 -> 43) and the price badge
+    pop onto screen in exact sync with the Kurdish voice & sound effects!
     """
     n_samples = int(round(duration * sample_rate))
+    groups = entry.groups or [entry.phone_display]
 
     if music_path is not None:
         bg_l, bg_r = decode_custom_music_pcm(music_path, duration, ffmpeg_bin, sample_rate)
     else:
         bg_l, bg_r = synthesize_theme_music_stereo(theme_key, duration, sample_rate)
 
-    # Prepare optional voice track
     voice_track = np.zeros(n_samples, dtype=np.float32)
+
+    # 1. Place human outro recording (`outro.mp3`) cleanly near the end of the video
+    outro_start_sec = duration - 0.50
     if outro_voice_path is not None:
-        clip = decode_audio_clip_mono(outro_voice_path, ffmpeg_bin, sample_rate)
-        # Place human outro clip cleanly near the end of the video
+        clip = decode_audio_clip_mono(outro_voice_path, ffmpeg_bin, sample_rate, trim_silence=True)
         end_margin = int(round(0.45 * sample_rate))
         start_idx = max(int(round(1.5 * sample_rate)), n_samples - end_margin - len(clip))
         end_idx = min(n_samples, start_idx + len(clip))
         if end_idx > start_idx:
             voice_track[start_idx:end_idx] = clip[: end_idx - start_idx]
-    elif tts_engine is not None and voice_mode == "full":
-        voice_start_sec = 0.72
-        segments = build_kurdish_narration_segments(entry)
-        max_speech_sec = max(3.0, duration - voice_start_sec - 0.45)
-        speech = tts_engine.synthesize_segments_to_fit(
-            segments, max_duration=max_speech_sec, target_sr=sample_rate
+            outro_start_sec = start_idx / float(sample_rate)
+
+    group_windows: List[Tuple[float, float]] = []
+    price_start_sec = 0.85 + len(groups) * 0.85
+    voice_start_sec = 0.85
+    available_sec = max(3.2, outro_start_sec - voice_start_sec - 0.35)
+
+    # 2A. Optional human 0.mp3..9.mp3 clips (if ever provided) -> synced per group
+    if human_digit_clips and len(human_digit_clips) == 10:
+        group_arrays: List[np.ndarray] = []
+        for grp in groups:
+            pieces = []
+            for d_idx, ch in enumerate(grp):
+                c = human_digit_clips.get(ch)
+                if c is not None:
+                    pieces.append(c)
+                    if d_idx < len(grp) - 1:
+                        pieces.append(np.zeros(int(round(0.035 * sample_rate)), dtype=np.float32))
+            group_arrays.append(np.concatenate(pieces) if pieces else np.zeros(int(0.3 * sample_rate), dtype=np.float32))
+
+        gap_s = 0.24
+        raw_total = sum(len(a) / float(sample_rate) for a in group_arrays) + gap_s * max(0, len(group_arrays) - 1)
+        tempo = 1.0
+        if raw_total > available_sec - 0.4:
+            tempo = min(1.55, (raw_total / max(1.5, available_sec - 0.4)) * 1.03)
+        cursor_s = voice_start_sec
+        for arr in group_arrays:
+            if tempo > 1.01:
+                arr = time_stretch_mono_atempo(arr, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate)
+            g_start = cursor_s
+            s_idx = int(round(g_start * sample_rate))
+            e_idx = min(int(round((outro_start_sec - 0.15) * sample_rate)), s_idx + len(arr))
+            if e_idx > s_idx:
+                voice_track[s_idx:e_idx] += arr[: e_idx - s_idx]
+            g_end = e_idx / float(sample_rate)
+            group_windows.append((g_start, g_end))
+            cursor_s = g_end + gap_s
+        price_start_sec = min(outro_start_sec - 0.8, cursor_s + 0.05)
+
+    # 2B. Automatic Studio-EQ Sorani Kurdish Synced Voiceover (Zero extra files needed!)
+    elif tts_engine is not None and voice_mode in ("synced", "full"):
+        group_texts = [group_to_kurdish_spoken(g, is_prefix=(i == 0)) for i, g in enumerate(groups)]
+        price_text = price_to_kurdish_spoken(entry.price_iqd)
+
+        def _synth_synced(lscale: float) -> Tuple[List[np.ndarray], np.ndarray]:
+            g_wavs = []
+            for gt in group_texts:
+                raw_g = tts_engine.synthesize_line(gt, length_scale=lscale)
+                out_len = max(1, int(round(len(raw_g) * sample_rate / float(tts_engine.sample_rate))))
+                rs_g = np.interp(
+                    np.linspace(0.0, 1.0, out_len, dtype=np.float64),
+                    np.linspace(0.0, 1.0, len(raw_g), dtype=np.float64),
+                    raw_g,
+                ).astype(np.float32)
+                rs_g = trim_and_normalize_voice_clip(rs_g, sample_rate=sample_rate, trim_silence=True)
+                g_wavs.append(rs_g)
+            raw_p = tts_engine.synthesize_line(price_text, length_scale=lscale)
+            p_len = max(1, int(round(len(raw_p) * sample_rate / float(tts_engine.sample_rate))))
+            rs_p = np.interp(
+                np.linspace(0.0, 1.0, p_len, dtype=np.float64),
+                np.linspace(0.0, 1.0, len(raw_p), dtype=np.float64),
+                raw_p,
+            ).astype(np.float32)
+            rs_p = trim_and_normalize_voice_clip(rs_p, sample_rate=sample_rate, trim_silence=True)
+            return g_wavs, rs_p
+
+        gap_group = 0.22
+        gap_before_price = 0.30
+        g_wavs, p_wav = _synth_synced(1.04)
+        total_need = (
+            sum(len(w) / float(sample_rate) for w in g_wavs)
+            + gap_group * max(0, len(g_wavs) - 1)
+            + gap_before_price
+            + len(p_wav) / float(sample_rate)
         )
-        vs = int(round(voice_start_sec * sample_rate))
-        ve = min(n_samples, vs + len(speech))
-        if ve > vs:
-            voice_track[vs:ve] = speech[: ve - vs]
-    elif tts_engine is not None and voice_mode == "outro":
-        speech = tts_engine.synthesize_segments_to_fit(
-            [VOICE_OUTRO_KURDISH], max_duration=min(6.0, duration - 2.0), target_sr=sample_rate
-        )
-        end_margin = int(round(0.55 * sample_rate))
-        vs = max(int(round(2.0 * sample_rate)), n_samples - end_margin - len(speech))
-        ve = min(n_samples, vs + len(speech))
-        if ve > vs:
-            voice_track[vs:ve] = speech[: ve - vs]
+        if total_need > available_sec:
+            # Gently tighten pace so every group + price finishes cleanly BEFORE outro.mp3
+            scale_factor = max(0.76, (available_sec / total_need) * 0.96)
+            gap_group = 0.16
+            gap_before_price = 0.22
+            g_wavs, p_wav = _synth_synced(1.04 * scale_factor)
+
+        # Assemble speech buffer first, apply warm studio EQ once across the whole narration
+        speech_buf = np.zeros(n_samples, dtype=np.float32)
+        cursor_s = voice_start_sec
+        limit_idx = int(round((outro_start_sec - 0.12) * sample_rate))
+
+        for gw in g_wavs:
+            g_start = cursor_s
+            s_idx = int(round(g_start * sample_rate))
+            e_idx = min(limit_idx, s_idx + len(gw))
+            if e_idx > s_idx:
+                speech_buf[s_idx:e_idx] += gw[: e_idx - s_idx]
+            g_end = e_idx / float(sample_rate)
+            group_windows.append((g_start, g_end))
+            cursor_s = g_end + gap_group
+
+        price_start_sec = min(outro_start_sec - 0.65, cursor_s + (gap_before_price - gap_group))
+        ps_idx = int(round(price_start_sec * sample_rate))
+        pe_idx = min(limit_idx, ps_idx + len(p_wav))
+        if pe_idx > ps_idx:
+            speech_buf[ps_idx:pe_idx] += p_wav[: pe_idx - ps_idx]
+
+        # Apply studio EQ to the active speech region so it sounds warm, rich, and clean
+        active_end = min(n_samples, max(pe_idx + int(0.2 * sample_rate), limit_idx))
+        if active_end > int(voice_start_sec * sample_rate) + 128:
+            st_i = max(0, int(voice_start_sec * sample_rate) - int(0.05 * sample_rate))
+            eq_seg = studio_eq_voice_mono(speech_buf[st_i:active_end], ffmpeg_bin, sample_rate)
+            seg_len = min(len(eq_seg), active_end - st_i)
+            voice_track[st_i : st_i + seg_len] += eq_seg[:seg_len]
+
+        # If no custom outro.mp3 exists, synthesize Kurdish closing line at the end too
+        if outro_voice_path is None:
+            raw_o = tts_engine.synthesize_segments_to_fit(
+                [VOICE_OUTRO_KURDISH], max_duration=min(5.0, duration - (pe_idx / float(sample_rate)) - 0.5), target_sr=sample_rate
+            )
+            eq_o = studio_eq_voice_mono(raw_o, ffmpeg_bin, sample_rate)
+            os_idx = max(pe_idx + int(0.35 * sample_rate), n_samples - int(0.45 * sample_rate) - len(eq_o))
+            oe_idx = min(n_samples, os_idx + len(eq_o))
+            if oe_idx > os_idx:
+                voice_track[os_idx:oe_idx] += eq_o[: oe_idx - os_idx]
+                outro_start_sec = os_idx / float(sample_rate)
+
+    # 2C. Fallback rhythmic group-by-group pop timing when voice is disabled
+    else:
+        cursor_s = 0.85
+        step_s = min(0.95, max(0.55, (available_sec - 1.2) / max(1, len(groups))))
+        for _ in groups:
+            group_windows.append((cursor_s, cursor_s + step_s * 0.78))
+            cursor_s += step_s
+        price_start_sec = min(outro_start_sec - 1.0, cursor_s + 0.25)
 
     # Smooth sidechain ducking envelope (lowers background music cleanly during speech)
     has_voice = float(np.max(np.abs(voice_track))) > 0.01
@@ -1757,16 +2310,21 @@ def build_final_audio_wav(
         win = int(sample_rate * 0.35)
         csum = np.cumsum(np.pad(active, (win // 2, win - win // 2)))
         smooth_act = np.clip((csum[win:] - csum[:-win]) / float(win) * 4.0, 0.0, 1.0)
-        duck_gain = 0.78 - 0.54 * smooth_act  # 0.78 normal, 0.24 while voice speaks
+        duck_gain = 0.76 - 0.54 * smooth_act  # 0.76 normal, 0.22 while voice speaks
     else:
         duck_gain = np.full(n_samples, 0.92, dtype=np.float32)
 
     mix_l = bg_l * duck_gain
     mix_r = bg_r * duck_gain
 
-    # Add Whoosh + Pop SFX synced to phone number entrance (0.48s) & subtle price pop (0.95s)
-    add_number_entrance_sfx(mix_l, mix_r, start_sec=0.48, sample_rate=sample_rate)
-    add_price_pop_sfx(mix_l, mix_r, start_sec=0.95, sample_rate=sample_rate)
+    # Sound Effects synced to the exact visual choreography:
+    # - Whoosh + Pop when Hero Card enters (0.42s)
+    # - Crisp rising Pop SFX at the exact moment EACH phone group (0770, 445, 29, 43) pops in!
+    # - Bright Sparkle Chime SFX at the exact moment the Price badge pops in!
+    add_number_entrance_sfx(mix_l, mix_r, start_sec=0.42, sample_rate=sample_rate)
+    for g_idx, (g_start, _) in enumerate(group_windows):
+        add_group_pop_sfx(mix_l, mix_r, start_sec=max(0.0, g_start - 0.04), pitch_step=g_idx, sample_rate=sample_rate)
+    add_price_pop_sfx(mix_l, mix_r, start_sec=max(0.0, price_start_sec - 0.04), sample_rate=sample_rate)
 
     # Layer voice centered in stereo field
     mix_l += voice_track * 0.98
@@ -1775,8 +2333,8 @@ def build_final_audio_wav(
     # Master fade-in (0.35s), fade-out (0.85s), and warm soft limiter
     t_all = np.arange(n_samples, dtype=np.float32) / float(sample_rate)
     master_env = np.clip(t_all / 0.35, 0.0, 1.0) * np.clip((duration - t_all) / 0.85, 0.0, 1.0)
-    mix_l = np.tanh(mix_l * 1.25) * master_env * 0.94
-    mix_r = np.tanh(mix_r * 1.25) * master_env * 0.94
+    mix_l = np.tanh(mix_l * 1.22) * master_env * 0.94
+    mix_r = np.tanh(mix_r * 1.22) * master_env * 0.94
 
     stereo = np.stack([mix_l, mix_r], axis=1)
     pcm16 = np.clip(stereo * 32767.0, -32768, 32767).astype("<i2")
@@ -1786,6 +2344,12 @@ def build_final_audio_wav(
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(pcm16.tobytes())
+
+    return AudioTimeline(
+        group_windows=group_windows,
+        price_start_sec=price_start_sec,
+        outro_start_sec=outro_start_sec,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1821,22 +2385,26 @@ def render_video(
     tts_engine: Optional[KurdishTTSEngine] = None,
     voice_mode: str = "none",
     outro_voice_path: Optional[Path] = None,
+    human_digit_clips: Optional[dict] = None,
+    human_intro_clip: Optional[np.ndarray] = None,
     preview_frame_path: Optional[Path] = None,
 ) -> None:
     """Render a single 1080x1920 vertical promo video using Pillow + FFmpeg."""
     base_bg = create_vertical_gradient(
         VIDEO_WIDTH, VIDEO_HEIGHT, theme.bg_top, theme.bg_mid, theme.bg_bottom
     )
+    has_note = bool(entry.top_note)
     logo_layer = create_rounded_logo(
         logo_path,
-        size=228,
-        corner_radius=48,
+        size=(212 if has_note else 228),
+        corner_radius=46,
         border_color=theme.accent,
         glow_color=theme.accent_secondary,
     )
     brand_layer = build_brand_layer(font_path, theme)
-    headline_layer = build_headline_layer(font_path, theme)
-    phone_card_layer, card_box = build_phone_card_layer(entry, font_path, theme)
+    top_note_layer = build_top_note_layer(entry.top_note, font_path, theme) if has_note else None
+    headline_layer = build_headline_layer(font_path, theme, compact=has_note)
+    phone_card_layer, card_box, group_sprites = build_phone_card_and_groups(entry, font_path, theme)
     price_layer = build_price_layer(entry, font_path, theme)
     addr_layer = build_footer_card(BOTTOM_ADDRESS, font_path, theme, icon_type="location")
     deliv_layer = build_footer_card(BOTTOM_DELIVERY, font_path, theme, icon_type="delivery")
@@ -1855,23 +2423,36 @@ def render_video(
 
     # Target vertical anchor coordinates (1080 x 1920 safe zone)
     cx = VIDEO_WIDTH / 2.0
-    y_logo = 235.0
-    y_brand = 408.0
-    y_headline = 575.0
-    y_card = 945.0
-    y_price = 1245.0
-    y_addr = 1540.0
-    y_deliv = 1695.0
+    if has_note:
+        y_logo = 205.0
+        y_brand = 368.0
+        y_note = 472.0
+        y_headline = 605.0
+        y_divider = 716.0
+        y_card = 960.0
+        y_price = 1260.0
+        y_addr = 1545.0
+        y_deliv = 1695.0
+    else:
+        y_logo = 235.0
+        y_brand = 408.0
+        y_note = 0.0
+        y_headline = 575.0
+        y_divider = 706.0
+        y_card = 945.0
+        y_price = 1245.0
+        y_addr = 1540.0
+        y_deliv = 1695.0
 
     total_frames = int(round(duration * fps))
-    preview_idx = int(total_frames * 0.55)
+    preview_idx = int(total_frames * 0.65)
     ffmpeg_bin = resolve_ffmpeg()
 
-    # Build unified 44.1kHz stereo audio (music + smooth ducking + entrance SFX + Kurdish voice)
+    # Build unified 44.1kHz stereo audio AND retrieve exact sync timestamps for groups & price!
     fd, tmp_name = tempfile.mkstemp(prefix="zana_audio_", suffix=".wav")
     os.close(fd)
     temp_wav: Optional[Path] = Path(tmp_name)
-    build_final_audio_wav(
+    timeline = build_final_audio_wav(
         entry=entry,
         theme_key=theme.key,
         duration=duration,
@@ -1881,7 +2462,10 @@ def render_video(
         tts_engine=tts_engine,
         voice_mode=voice_mode,
         outro_voice_path=outro_voice_path,
+        human_digit_clips=human_digit_clips,
+        human_intro_clip=human_intro_clip,
     )
+    t_price = timeline.price_start_sec
 
     cmd = [
         ffmpeg_bin,
@@ -1952,10 +2536,10 @@ def render_video(
                 card_s = 0.65 + 0.35 * p_card
                 card_a = clamp01((t - 0.55) / 0.35)
 
-                p_price = ease_out_back((t - 1.0) / 0.75, overshoot=1.6)
+                p_price = ease_out_back((t - t_price) / 0.70, overshoot=1.6)
                 price_x, price_y = cx, y_price
-                price_s = (0.5 + 0.5 * p_price) * (1.0 + 0.032 * math.sin(max(0.0, t - 1.7) * 4.2))
-                price_a = clamp01((t - 1.0) / 0.3)
+                price_s = (0.5 + 0.5 * p_price) * (1.0 + 0.032 * math.sin(max(0.0, t - t_price - 0.65) * 4.2))
+                price_a = clamp01((t - t_price) / 0.25)
 
                 p_f1 = ease_out_cubic((t - 1.35) / 0.65)
                 p_f2 = ease_out_cubic((t - 1.55) / 0.65)
@@ -1975,9 +2559,9 @@ def render_video(
                 card_x, card_y = cx - (1 - p_card) * 320, y_card
                 card_s, card_a = 1.0, p_card
 
-                p_price = ease_out_cubic((t - 0.85) / 0.7)
+                p_price = ease_out_cubic((t - t_price) / 0.65)
                 price_x, price_y = cx + (1 - p_price) * 320, y_price
-                price_s = 1.0 + 0.028 * math.sin(max(0.0, t - 1.5) * 5.0)
+                price_s = 1.0 + 0.028 * math.sin(max(0.0, t - t_price - 0.6) * 5.0)
                 price_a = p_price
 
                 p_f1 = ease_out_cubic((t - 1.2) / 0.65)
@@ -1999,10 +2583,10 @@ def render_video(
                 card_x, card_y = cx, y_card + (1 - p_card) * 55 + float_y
                 card_s, card_a = 0.9 + 0.1 * p_card, p_card
 
-                p_price = ease_out_back((t - 1.05) / 0.8, overshoot=1.25)
+                p_price = ease_out_back((t - t_price) / 0.72, overshoot=1.25)
                 price_x, price_y = cx, y_price + float_y * 0.55
                 price_s = 0.72 + 0.28 * p_price
-                price_a = clamp01((t - 1.05) / 0.35)
+                price_a = clamp01((t - t_price) / 0.28)
 
                 p_f1 = ease_out_cubic((t - 1.4) / 0.7)
                 p_f2 = ease_out_cubic((t - 1.65) / 0.7)
@@ -2023,14 +2607,14 @@ def render_video(
                 card_x, card_y = cx, y_card + math.sin(t * 2.8) * 7
                 card_s, card_a = 0.7 + 0.3 * p_card, clamp01((t - 0.5) / 0.3)
 
-                p_price = ease_out_back((t - 0.95) / 0.75, overshoot=1.8)
+                p_price = ease_out_back((t - t_price) / 0.70, overshoot=1.8)
                 price_x, price_y = cx, y_price
-                price_s = (0.55 + 0.45 * p_price) * (1.0 + 0.036 * math.sin(max(0.0, t - 1.7) * 4.8))
-                price_a = clamp01((t - 0.95) / 0.28)
+                price_s = (0.55 + 0.45 * p_price) * (1.0 + 0.036 * math.sin(max(0.0, t - t_price - 0.65) * 4.8))
+                price_a = clamp01((t - t_price) / 0.25)
 
-                # Expanding glowing ripple behind price pill
-                if t > 1.3:
-                    ring_prog = ((t - 1.3) * 0.7) % 1.0
+                # Expanding glowing ripple behind price pill once revealed
+                if t > t_price + 0.2:
+                    ring_prog = ((t - t_price - 0.2) * 0.7) % 1.0
                     ring_draw = ImageDraw.Draw(frame, "RGBA")
                     rw = 340 + ring_prog * 145
                     rh = 72 + ring_prog * 58
@@ -2060,12 +2644,12 @@ def render_video(
                 card_x, card_y = cx, y_card
                 card_s, card_a = 1.18 - 0.18 * p_card, p_card
 
-                p_price = ease_out_back((t - 0.9) / 0.7, overshoot=1.45)
+                p_price = ease_out_back((t - t_price) / 0.68, overshoot=1.45)
                 # Subtle double-beat heartbeat pulse
-                beat = max(0.0, math.sin(max(0.0, t - 1.6) * 5.2)) ** 6
-                price_x, price_y = cx, y_price + (1 - clamp01((t - 0.9) / 0.5)) * 60
+                beat = max(0.0, math.sin(max(0.0, t - t_price - 0.6) * 5.2)) ** 6
+                price_x, price_y = cx, y_price + (1 - clamp01((t - t_price) / 0.45)) * 60
                 price_s = (0.7 + 0.3 * p_price) * (1.0 + 0.045 * beat)
-                price_a = clamp01((t - 0.9) / 0.28)
+                price_a = clamp01((t - t_price) / 0.25)
 
                 p_f1 = ease_out_cubic((t - 1.25) / 0.6)
                 p_f2 = ease_out_cubic((t - 1.45) / 0.6)
@@ -2078,7 +2662,7 @@ def render_video(
                 half_len = int(230 * line_p)
                 ldraw = ImageDraw.Draw(frame, "RGBA")
                 ldraw.line(
-                    [(cx - half_len, 706), (cx + half_len, 706)],
+                    [(cx - half_len, y_divider), (cx + half_len, y_divider)],
                     fill=(*theme.accent, int(170 * line_p)),
                     width=3,
                 )
@@ -2093,12 +2677,63 @@ def render_video(
                 scale=1.0,
                 alpha=clamp01((t - 0.15) / 0.5),
             )
+            if top_note_layer is not None:
+                p_note = ease_out_back((t - 0.20) / 0.65, overshoot=1.35)
+                note_s = (0.68 + 0.32 * p_note) * (1.0 + 0.016 * math.sin(max(0.0, t - 0.9) * 3.0))
+                paste_animated_layer(
+                    frame,
+                    top_note_layer,
+                    cx,
+                    y_note,
+                    scale=note_s,
+                    alpha=clamp01((t - 0.20) / 0.28),
+                )
             paste_animated_layer(frame, headline_layer, head_x, head_y, scale=head_s, alpha=head_a)
             paste_animated_layer(frame, phone_card_layer, card_x, card_y, scale=card_s, alpha=card_a)
 
-            # Periodic shimmering light bar clipped cleanly inside the phone card
-            if t > 1.6 and card_a > 0.95 and abs(card_s - 1.0) < 0.02:
-                shimmer_cycle = (t - 1.6) % 2.8
+            # Group-by-group synced phone number reveal (e.g. 0770 -> 445 -> 29 -> 43)
+            for g_idx, g_sp in enumerate(group_sprites):
+                if g_idx < len(timeline.group_windows):
+                    g_start, g_end = timeline.group_windows[g_idx]
+                else:
+                    g_start, g_end = 0.85 + g_idx * 0.75, 1.45 + g_idx * 0.75
+                if t < g_start:
+                    continue
+                dt_g = t - g_start
+                pop_p = ease_out_back(dt_g / 0.34, overshoot=1.45)
+                g_alpha = clamp01(dt_g / 0.14) * card_a
+                gx = card_x + g_sp["rel_x"] * card_s
+                gy = card_y + g_sp["rel_y"] * card_s
+
+                # Active speaking glow smoothly settles into crisp white after group finishes
+                is_active = t <= g_end + 0.18
+                glow_blend = 1.0 if t <= g_end else clamp01(1.0 - (t - g_end) / 0.30)
+                active_boost = 1.0 + 0.06 * glow_blend
+                g_scale = card_s * (0.58 + 0.42 * pop_p) * active_boost
+
+                if glow_blend < 0.98:
+                    paste_animated_layer(
+                        frame,
+                        g_sp["white"],
+                        gx,
+                        gy,
+                        scale=g_scale,
+                        alpha=g_alpha * (1.0 - glow_blend),
+                    )
+                if glow_blend > 0.02 or is_active:
+                    paste_animated_layer(
+                        frame,
+                        g_sp["glow"],
+                        gx,
+                        gy,
+                        scale=g_scale,
+                        alpha=g_alpha * glow_blend,
+                    )
+
+            # Periodic shimmering light bar clipped cleanly inside the phone card once full number is revealed
+            last_g_end = timeline.group_windows[-1][0] if timeline.group_windows else 1.6
+            if t > last_g_end + 0.4 and card_a > 0.95 and abs(card_s - 1.0) < 0.02:
+                shimmer_cycle = (t - last_g_end - 0.4) % 2.8
                 if shimmer_cycle < 0.85:
                     sp = shimmer_cycle / 0.85
                     sx = int(-120 + sp * (card_inner_w + 240))
@@ -2181,9 +2816,9 @@ def main() -> int:
     parser.add_argument("--music", default=None, help="Optional MP3/WAV file or folder of music tracks")
     parser.add_argument(
         "--voice-mode",
-        choices=["none", "outro", "full"],
-        default="none",
-        help="Voice mode: none (music+SFX or custom outro.mp3), outro (AI ending only), full (AI full)",
+        choices=["synced", "none", "outro", "full"],
+        default="synced",
+        help="Voice mode: synced (group-synced Kurdish voice + outro.mp3), none (music+SFX only), outro, full",
     )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
@@ -2216,16 +2851,37 @@ def main() -> int:
     else:
         print("Audio mode: Built-in copyright-free theme promo beats + Entrance SFX")
 
+    ffmpeg_bin = resolve_ffmpeg()
     outro_voice = discover_outro_voice_file()
+    intro_voice_path = discover_intro_voice_file()
+    digit_files = discover_human_digit_files()
+    human_digit_clips: Optional[dict] = None
+    human_intro_clip: Optional[np.ndarray] = None
+
+    if len(digit_files) == 10:
+        print(f"Human digit voice: Loaded all 10 clips (0-9) from '{digit_files['0'].parent}'")
+        human_digit_clips = {
+            d: decode_audio_clip_mono(p, ffmpeg_bin, sample_rate=44100, trim_silence=True)
+            for d, p in digit_files.items()
+        }
+        if intro_voice_path is not None:
+            print(f"Intro voice: Custom human recording ({intro_voice_path})")
+            human_intro_clip = decode_audio_clip_mono(
+                intro_voice_path, ffmpeg_bin, sample_rate=44100, trim_silence=True
+            )
+    elif len(digit_files) > 0:
+        missing = [d for d in "0123456789" if d not in digit_files]
+        print(f"NOTE: Found {len(digit_files)}/10 digit clips (missing: {', '.join(missing)}). Need all 0-9 to read numbers.")
+
     tts_engine: Optional[KurdishTTSEngine] = None
     if outro_voice is not None:
-        print(f"Outro voice: Custom human recording ({outro_voice.name})")
-    elif args.voice_mode in ("outro", "full"):
+        print(f"Outro voice: Custom human recording ({outro_voice})")
+    if human_digit_clips is None and args.voice_mode in ("synced", "outro", "full"):
         tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
         if tts_engine is not None:
-            print(f"Voiceover: Sorani Kurdish Neural TTS active (mode={args.voice_mode})")
-    else:
-        print("Voiceover: Off (clean music + entrance SFX; drop outro.mp3 to add your real voice)")
+            print(f"Voiceover: Studio-EQ Sorani Kurdish TTS active (mode={args.voice_mode})")
+    elif human_digit_clips is None and outro_voice is None:
+        print("Voiceover: Off (clean music + entrance SFX)")
 
     rng = random.Random(args.seed)
     count = min(args.count, len(entries))
@@ -2253,10 +2909,11 @@ def main() -> int:
 
         track_path = music_files[(idx - 1) % len(music_files)] if music_files else None
         audio_label = track_path.name if track_path else f"Built-in ({theme.key})"
+        note_str = f" | Note: {entry.top_note}" if entry.top_note else ""
         print(
             f"[{idx}/{count}] Rendering {filename} | "
-            f"Number: {entry.phone_display} | Price: {entry.price_display} | "
-            f"Section col: {entry.section_col} | Theme: {theme.name} | Audio: {audio_label}"
+            f"Number: {entry.phone_display} | Price: {entry.price_display}{note_str} | "
+            f"Theme: {theme.name} | Audio: {audio_label}"
         )
         render_video(
             entry=entry,
@@ -2271,6 +2928,8 @@ def main() -> int:
             tts_engine=tts_engine,
             voice_mode=args.voice_mode,
             outro_voice_path=outro_voice,
+            human_digit_clips=human_digit_clips,
+            human_intro_clip=human_intro_clip,
             preview_frame_path=preview_path,
         )
         size_mb = out_path.stat().st_size / (1024 * 1024)
