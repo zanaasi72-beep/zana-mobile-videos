@@ -1566,7 +1566,12 @@ def number_to_kurdish(n: int) -> str:
     if n < 1000:
         hundreds = n // 100
         rem = n % 100
-        h_word = "سەد" if hundreds == 1 else f"{KURDISH_ONES[hundreds]} سەد"
+        if hundreds == 1:
+            h_word = "سەد"
+        elif hundreds == 7:
+            h_word = "حەوسەد"
+        else:
+            h_word = f"{KURDISH_ONES[hundreds]}سەد"
         return h_word if rem == 0 else f"{h_word} و {number_to_kurdish(rem)}"
     if n < 1_000_000:
         thousands = n // 1000
@@ -1853,12 +1858,19 @@ def load_kurdish_voice_cloner(
 
 def build_natural_kurdish_phone_groups(groups: List[str]) -> List[str]:
     """
-    Convert phone number groups into 100% authentic natural Sorani Kurdish words:
-    e.g. 0770 -> 'سفر حەوت حەوت سفر', 487 -> 'چوار سەد و هەشتا و حەوت', 80 -> 'هەشتا', 40 -> 'چل'.
+    Convert Iraqi mobile number groups into 100% natural spoken Sorani Kurdish:
+    - 0770 -> 'سفر حەوسەد و حەفتا'
+    - 0777 -> 'سفر حەوسەد و حەفتا و حەوت'
+    - 0771 -> 'سفر حەوسەد و حەفتا و یەک'
+    - 487  -> 'چوارسەد و هەشتا و حەوت'
+    - 80   -> 'هەشتا'
     """
     spoken: List[str] = []
     for idx, g in enumerate(groups):
-        if idx == 0 or g.startswith("0") or len(g) == 1:
+        if idx == 0 and len(g) == 4 and g.startswith("0") and g[1] != "0":
+            # Natural Iraqi Kurdish prefix reading: 0770 -> 'سفر حەوسەد و حەفتا'
+            spoken.append(f"سفر {number_to_kurdish(int(g[1:]))}")
+        elif idx == 0 or g.startswith("0") or len(g) == 1:
             spoken.append(digits_to_kurdish(g))
         elif len(g) in (2, 3):
             spoken.append(number_to_kurdish(int(g)))
@@ -1934,7 +1946,7 @@ class ElevenLabsKurdishTTS:
     """
 
     DEFAULT_VOICE_ID = "cgSgspJ2msm6clMCkdW9"  # Jessica - Playful, Bright, Warm (Free API premade)
-    DEFAULT_MODEL_ID = "eleven_v3"
+    DEFAULT_MODEL_ID = "eleven_v4"  # Native Sorani Kurdish (ckb) support!
 
     def __init__(
         self,
@@ -1946,7 +1958,7 @@ class ElevenLabsKurdishTTS:
         self.voice_id = (voice_id or "").strip() or self.DEFAULT_VOICE_ID
         self.model_id = (model_id or "").strip() or self.DEFAULT_MODEL_ID
 
-    def _call_api(self, text: str, with_timestamps: bool = True, include_lang: bool = False) -> requests.Response:
+    def _call_api(self, text: str, with_timestamps: bool = True, include_lang: bool = True) -> requests.Response:
         suffix = "/with-timestamps" if with_timestamps else ""
         url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}{suffix}"
         headers = {
@@ -1958,9 +1970,8 @@ class ElevenLabsKurdishTTS:
             "text": text,
             "model_id": self.model_id,
             "voice_settings": {
-                "stability": 0.5,
+                "stability": 0.35,
                 "similarity_boost": 0.75,
-                "speed": 1.14,
             },
         }
         if include_lang:
@@ -2005,8 +2016,10 @@ class ElevenLabsKurdishTTS:
         parts.append(price_text)
         full_text = "".join(parts)
 
-        # Call ElevenLabs /with-timestamps (eleven_v3 auto-detects Sorani Kurdish cleanly)
-        resp = self._call_api(full_text, with_timestamps=True, include_lang=False)
+        # Call ElevenLabs v4 /with-timestamps with native Sorani Kurdish (language_code='ckb')
+        resp = self._call_api(full_text, with_timestamps=True, include_lang=True)
+        if resp.status_code in (400, 422):
+            resp = self._call_api(full_text, with_timestamps=True, include_lang=False)
 
         alignment = None
         if resp.status_code == 200:
@@ -2015,7 +2028,9 @@ class ElevenLabsKurdishTTS:
             alignment = data.get("alignment") or data.get("normalized_alignment")
         else:
             # Fallback to standard TTS endpoint if /with-timestamps is unavailable
-            resp2 = self._call_api(full_text, with_timestamps=False, include_lang=False)
+            resp2 = self._call_api(full_text, with_timestamps=False, include_lang=True)
+            if resp2.status_code in (400, 422):
+                resp2 = self._call_api(full_text, with_timestamps=False, include_lang=False)
             resp2.raise_for_status()
             mp3_bytes = resp2.content
 
@@ -2520,9 +2535,11 @@ def build_final_audio_wav(
 
     voice_track = np.zeros(n_samples, dtype=np.float32)
 
-    # 1. Decide whether a custom human outro.mp3 should override the unified Sorani voice
+    # 1. Decide whether a custom human/ElevenLabs outro.mp3 should play at the end
     outro_start_sec = duration - 0.50
-    use_external_outro = (outro_voice_path is not None) and (voice_mode != "sorani")
+    use_external_outro = (outro_voice_path is not None) and (
+        elevenlabs_tts is not None or voice_mode != "sorani"
+    )
     if use_external_outro and outro_voice_path is not None:
         clip = decode_audio_clip_mono(outro_voice_path, ffmpeg_bin, sample_rate, trim_silence=True)
         end_margin = int(round(0.45 * sample_rate))
@@ -2534,12 +2551,44 @@ def build_final_audio_wav(
 
     group_windows: List[Tuple[float, float]] = []
     price_start_sec = 0.85 + len(groups) * 0.85
-    voice_start_sec = 0.72
+    voice_start_sec = 0.80
     available_sec = max(3.2, outro_start_sec - voice_start_sec - 0.35)
 
-    # 2A-000. PURE NATIVE SORANI KURDISH UNIFIED VOICE (Vekol ONNX + Warm Studio EQ)
-    # 100% authentic Sorani Kurdish accent (zero Persian accent, zero skipped numbers, zero API fees!)
-    if voice_mode == "sorani" and tts_engine is not None and not (human_digit_clips and len(human_digit_clips) == 10):
+    # 2A-00. ELEVENLABS v4 NATIVE SORANI KURDISH (ckb) -> EXACT Jessica voice + exact ms timestamps!
+    if elevenlabs_tts is not None and not (human_digit_clips and len(human_digit_clips) == 10):
+        spoken_groups = build_natural_kurdish_phone_groups(groups)
+        price_text = price_to_kurdish_spoken(entry.price_iqd)
+        try:
+            el_audio, rel_group_wins, rel_price_s = elevenlabs_tts.synthesize_synced_kurdish(
+                spoken_groups=spoken_groups,
+                price_text=price_text,
+                ffmpeg_bin=ffmpeg_bin,
+                sample_rate=sample_rate,
+            )
+            tempo = 1.0
+            raw_dur = len(el_audio) / float(sample_rate)
+            if raw_dur > available_sec and available_sec > 2.0:
+                tempo = min(1.35, (raw_dur / available_sec) * 1.02)
+                el_audio = time_stretch_mono_atempo(
+                    el_audio, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate
+                )
+
+            limit_idx = int(round((outro_start_sec - 0.14) * sample_rate))
+            ps = int(round(voice_start_sec * sample_rate))
+            pe = min(limit_idx, ps + len(el_audio))
+            if pe > ps:
+                voice_track[ps:pe] += el_audio[: pe - ps]
+
+            group_windows = [
+                (voice_start_sec + gs / tempo, voice_start_sec + ge / tempo)
+                for gs, ge in rel_group_wins
+            ]
+            price_start_sec = min(outro_start_sec - 0.65, voice_start_sec + rel_price_s / tempo)
+        except Exception as exc:
+            print(f"WARNING: ElevenLabs TTS failed for {entry.phone_display} ({exc}). Using fallback.")
+
+    # 2A-000. PURE NATIVE SORANI KURDISH OFFLINE FALLBACK (Vekol ONNX + Warm Studio EQ)
+    if not group_windows and voice_mode in ("auto", "sorani") and tts_engine is not None and not (human_digit_clips and len(human_digit_clips) == 10):
         spoken_groups = build_natural_kurdish_phone_groups(groups)
         # Prefixing "ژمارە:" warms up the first syllable so "سفر" is always crisp and natural!
         phone_sentence = f"ژمارە: {'، '.join(spoken_groups)}."
@@ -2605,39 +2654,6 @@ def build_final_audio_wav(
         if oe_idx > os_idx:
             voice_track[os_idx:oe_idx] += o_wav[: oe_idx - os_idx]
             outro_start_sec = os_idx / float(sample_rate)
-
-    # 2A-00. ELEVENLABS STUDIO KURDISH (only if explicitly selected)
-    elif elevenlabs_tts is not None and not (human_digit_clips and len(human_digit_clips) == 10):
-        spoken_groups = build_natural_kurdish_phone_groups(groups)
-        price_text = price_to_kurdish_spoken(entry.price_iqd)
-        try:
-            el_audio, rel_group_wins, rel_price_s = elevenlabs_tts.synthesize_synced_kurdish(
-                spoken_groups=spoken_groups,
-                price_text=price_text,
-                ffmpeg_bin=ffmpeg_bin,
-                sample_rate=sample_rate,
-            )
-            tempo = 1.0
-            raw_dur = len(el_audio) / float(sample_rate)
-            if raw_dur > available_sec and available_sec > 2.0:
-                tempo = min(1.35, (raw_dur / available_sec) * 1.02)
-                el_audio = time_stretch_mono_atempo(
-                    el_audio, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate
-                )
-
-            limit_idx = int(round((outro_start_sec - 0.14) * sample_rate))
-            ps = int(round(voice_start_sec * sample_rate))
-            pe = min(limit_idx, ps + len(el_audio))
-            if pe > ps:
-                voice_track[ps:pe] += el_audio[: pe - ps]
-
-            group_windows = [
-                (voice_start_sec + gs / tempo, voice_start_sec + ge / tempo)
-                for gs, ge in rel_group_wins
-            ]
-            price_start_sec = min(outro_start_sec - 0.65, voice_start_sec + rel_price_s / tempo)
-        except Exception as exc:
-            print(f"WARNING: ElevenLabs TTS failed for {entry.phone_display} ({exc}). Using clean music + SFX.")
 
     # 2A-0. ZERO-SHOT CLONED VOICE (`outro.mp3` speaker via Kurdish F5-TTS!) -> exact same voice throughout!
     if not group_windows and voice_cloner is not None and voice_mode in ("synced", "full") and not (human_digit_clips and len(human_digit_clips) == 10):
@@ -3322,9 +3338,9 @@ def main() -> int:
     parser.add_argument("--elevenlabs-model", default=None, help="ElevenLabs Model ID (default: eleven_v3)")
     parser.add_argument(
         "--voice-mode",
-        choices=["sorani", "none", "elevenlabs", "synced", "outro", "full"],
-        default="sorani",
-        help="Voice mode: sorani (100%% pure Sorani Kurdish Vekol + studio EQ, default), none, elevenlabs",
+        choices=["auto", "elevenlabs", "sorani", "none", "synced", "outro", "full"],
+        default="auto",
+        help="Voice mode: auto (ElevenLabs v4 ckb if key set, else offline Sorani Vekol)",
     )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
@@ -3383,11 +3399,7 @@ def main() -> int:
     voice_cloner: Optional[KurdishF5VoiceCloner] = None
     elevenlabs_tts: Optional[ElevenLabsKurdishTTS] = None
 
-    if args.voice_mode == "sorani" and human_digit_clips is None:
-        tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
-        if tts_engine is not None:
-            print("Voiceover: Pure Native Sorani Kurdish TTS (Vekol ONNX + Studio EQ) active")
-    elif args.voice_mode == "elevenlabs":
+    if args.voice_mode in ("auto", "elevenlabs") and human_digit_clips is None:
         elevenlabs_tts = load_elevenlabs_tts(
             api_key=args.elevenlabs_key,
             voice_id=args.elevenlabs_voice,
@@ -3395,10 +3407,15 @@ def main() -> int:
         )
         if elevenlabs_tts is not None:
             print(
-                f"Voiceover: ElevenLabs TTS active "
+                f"Voiceover: ElevenLabs v4 Native Sorani Kurdish (ckb) active "
                 f"(model={elevenlabs_tts.model_id}, voice_id={elevenlabs_tts.voice_id})"
             )
-    elif human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
+
+    if elevenlabs_tts is None and args.voice_mode in ("auto", "sorani") and human_digit_clips is None:
+        tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
+        if tts_engine is not None:
+            print("Voiceover: Pure Native Sorani Kurdish TTS (Vekol ONNX + Studio EQ) active")
+    elif elevenlabs_tts is None and human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
         voice_cloner = load_kurdish_voice_cloner(
             outro_voice_path=outro_voice,
             ffmpeg_bin=ffmpeg_bin,
@@ -3406,7 +3423,7 @@ def main() -> int:
         )
         if voice_cloner is not None:
             print(f"Voiceover: Kurdish F5-TTS Zero-Shot Voice Cloning active (matching '{outro_voice.name}'!)")
-    if args.voice_mode != "sorani" and outro_voice is not None:
+    if outro_voice is not None and (elevenlabs_tts is not None or args.voice_mode != "sorani"):
         print(f"Outro voice: Custom studio recording ({outro_voice})")
     if elevenlabs_tts is None and tts_engine is None and human_digit_clips is None and voice_cloner is None and outro_voice is None:
         print("Voiceover: Off (clean music + entrance SFX)")
