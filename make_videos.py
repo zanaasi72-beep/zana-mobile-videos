@@ -2314,21 +2314,24 @@ def add_group_pop_sfx(
     pitch_step: int = 0,
     sample_rate: int = 44100,
 ) -> None:
-    """Crisp soft pop/tick SFX synchronized with each phone-number group appearing on screen."""
+    """Crisp, pleasant musical pop/chime SFX synchronized with each phone-number group appearing."""
     n_total = len(left)
     start_idx = int(round(start_sec * sample_rate))
-    c_len = int(round(0.18 * sample_rate))
+    c_len = int(round(0.24 * sample_rate))
     c_end = min(n_total, start_idx + c_len)
     if c_end <= start_idx:
         return
     tc = np.arange(c_end - start_idx, dtype=np.float32) / float(sample_rate)
-    # Subtle rising musical pitch across groups (C6 -> D6 -> E6 -> G6)
+    # Rising pentatonic chime across groups (C6 -> D6 -> E6 -> G6 -> A6)
     notes = (1046.5, 1174.7, 1318.5, 1568.0, 1760.0)
     hz = notes[pitch_step % len(notes)]
     attack = np.clip(tc / 0.004, 0.0, 1.0)
-    pop_phase = 2.0 * np.pi * (150.0 * tc + (210.0 / 40.0) * (1.0 - np.exp(-40.0 * tc)))
-    pop = np.sin(pop_phase) * np.exp(-tc * 38.0) * 0.22
-    sparkle = np.sin(2.0 * np.pi * hz * tc) * np.exp(-tc * 18.0) * 0.14
+    pop_phase = 2.0 * np.pi * (145.0 * tc + (240.0 / 38.0) * (1.0 - np.exp(-38.0 * tc)))
+    pop = np.sin(pop_phase) * np.exp(-tc * 34.0) * 0.28
+    sparkle = (
+        np.sin(2.0 * np.pi * hz * tc) * np.exp(-tc * 14.0) * 0.18
+        + np.sin(2.0 * np.pi * (hz * 1.5) * tc) * np.exp(-tc * 20.0) * 0.08
+    )
     hit = (pop + sparkle) * attack
     left[start_idx:c_end] += hit
     right[start_idx:c_end] += hit
@@ -2532,14 +2535,16 @@ def build_final_audio_wav(
                 voice_track[os_idx:oe_idx] += eq_o[: oe_idx - os_idx]
                 outro_start_sec = os_idx / float(sample_rate)
 
-    # 2C. Fallback rhythmic group-by-group pop timing when voice is disabled
+    # 2C. Clean, rhythmic group-by-group reveal synced with musical Pop SFX (100% mistake-free!)
     else:
-        cursor_s = 0.85
-        step_s = min(0.95, max(0.55, (available_sec - 1.2) / max(1, len(groups))))
+        cursor_s = 1.05
+        n_groups = max(1, len(groups))
+        # Spread group reveals rhythmically between 1.05s and ~4.8s, followed by Price chime pop!
+        step_s = min(1.05, max(0.75, 4.10 / n_groups))
         for _ in groups:
             group_windows.append((cursor_s, cursor_s + step_s * 0.78))
             cursor_s += step_s
-        price_start_sec = min(outro_start_sec - 1.0, cursor_s + 0.25)
+        price_start_sec = min(outro_start_sec - 1.5, cursor_s + 0.25)
 
     # Smooth sidechain ducking envelope (lowers background music cleanly during speech)
     has_voice = float(np.max(np.abs(voice_track))) > 0.01
@@ -3056,9 +3061,9 @@ def main() -> int:
     parser.add_argument("--music", default=None, help="Optional MP3/WAV file or folder of music tracks")
     parser.add_argument(
         "--voice-mode",
-        choices=["synced", "none", "outro", "full"],
-        default="synced",
-        help="Voice mode: synced (group-synced Kurdish voice + outro.mp3), none (music+SFX only), outro, full",
+        choices=["none", "synced", "outro", "full"],
+        default="none",
+        help="Voice mode: none (clean music + synced pop SFX + outro.mp3), synced/outro/full (experimental AI TTS)",
     )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
