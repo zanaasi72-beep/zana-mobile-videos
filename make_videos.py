@@ -5,6 +5,7 @@ Generates 5 visually distinct animated promo videos daily from a Google Sheet.
 """
 
 import argparse
+import base64
 import csv
 import io
 import json
@@ -1923,6 +1924,157 @@ def align_group_windows_by_energy(
     return windows
 
 
+class ElevenLabsKurdishTTS:
+    """
+    Studio-quality Sorani Kurdish (ckb) TTS using ElevenLabs v3 API (`/with-timestamps`).
+    Uses the user's exact ElevenLabs voice (`ELEVENLABS_VOICE_ID`) so the phone number,
+    price, and `outro.mp3` share the exact same broadcast studio voice, with exact
+    character-level millisecond timestamps to pop each group (0770 -> 487 -> 80 -> 80 -> price)
+    in perfect sync!
+    """
+
+    DEFAULT_VOICE_ID = "nPczCjzI2devNBz1zQrb"  # Brian - Deep, Resonant and Comforting (Free API premade)
+    DEFAULT_MODEL_ID = "eleven_v3"
+
+    def __init__(
+        self,
+        api_key: str,
+        voice_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.voice_id = (voice_id or "").strip() or self.DEFAULT_VOICE_ID
+        self.model_id = (model_id or "").strip() or self.DEFAULT_MODEL_ID
+
+    def _call_api(self, text: str, with_timestamps: bool = True, include_lang: bool = False) -> requests.Response:
+        suffix = "/with-timestamps" if with_timestamps else ""
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{self.voice_id}{suffix}"
+        headers = {
+            "xi-api-key": self.api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json" if with_timestamps else "audio/mpeg",
+        }
+        payload: dict = {
+            "text": text,
+            "model_id": self.model_id,
+            "voice_settings": {
+                "stability": 0.5,
+                "similarity_boost": 0.75,
+                "speed": 1.14,
+            },
+        }
+        if include_lang:
+            payload["language_code"] = "ckb"
+        return requests.post(
+            url,
+            headers=headers,
+            params={"output_format": "mp3_44100_128"},
+            json=payload,
+            timeout=60,
+        )
+
+    def synthesize_synced_kurdish(
+        self,
+        spoken_groups: List[str],
+        price_text: str,
+        ffmpeg_bin: str,
+        sample_rate: int = 44100,
+    ) -> Tuple[np.ndarray, List[Tuple[float, float]], float]:
+        """
+        Synthesize phone groups + price in ONE API call (~65 chars) and return:
+        (mono_float32_audio, relative_group_windows, relative_price_start_sec).
+        """
+        # Build text while tracking exact character spans for each group & the price
+        parts: List[str] = []
+        group_char_spans: List[Tuple[int, int]] = []
+        cursor = 0
+        for idx, g_word in enumerate(spoken_groups):
+            if idx > 0:
+                sep = "، "
+                parts.append(sep)
+                cursor += len(sep)
+            start_c = cursor
+            parts.append(g_word)
+            cursor += len(g_word)
+            group_char_spans.append((start_c, cursor))
+
+        sep_price = ". "
+        parts.append(sep_price)
+        cursor += len(sep_price)
+        price_start_c = cursor
+        parts.append(price_text)
+        full_text = "".join(parts)
+
+        # Call ElevenLabs /with-timestamps (eleven_v3 auto-detects Sorani Kurdish cleanly)
+        resp = self._call_api(full_text, with_timestamps=True, include_lang=False)
+
+        alignment = None
+        if resp.status_code == 200:
+            data = resp.json()
+            mp3_bytes = base64.b64decode(data["audio_base64"])
+            alignment = data.get("alignment") or data.get("normalized_alignment")
+        else:
+            # Fallback to standard TTS endpoint if /with-timestamps is unavailable
+            resp2 = self._call_api(full_text, with_timestamps=False, include_lang=False)
+            resp2.raise_for_status()
+            mp3_bytes = resp2.content
+
+        # Decode MP3 bytes to normalized mono float32 at sample_rate
+        fd, tmp_mp3 = tempfile.mkstemp(prefix="zana_el_", suffix=".mp3")
+        os.close(fd)
+        tmp_p = Path(tmp_mp3)
+        try:
+            tmp_p.write_bytes(mp3_bytes)
+            audio = decode_audio_clip_mono(tmp_p, ffmpeg_bin, sample_rate=sample_rate, trim_silence=False)
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+
+        total_dur = len(audio) / float(sample_rate)
+
+        # Extract exact millisecond group & price timestamps from ElevenLabs alignment
+        group_windows: List[Tuple[float, float]] = []
+        price_rel_sec: Optional[float] = None
+
+        if alignment:
+            starts = alignment.get("character_start_times_seconds") or []
+            ends = alignment.get("character_end_times_seconds") or []
+            n_al = min(len(starts), len(ends))
+            if n_al >= max(1, price_start_c + 1):
+                for sc, ec in group_char_spans:
+                    s_idx = min(sc, n_al - 1)
+                    e_idx = min(max(sc, ec - 1), n_al - 1)
+                    gs = float(starts[s_idx])
+                    ge = max(gs + 0.18, float(ends[e_idx]))
+                    group_windows.append((gs, ge))
+                price_rel_sec = float(starts[min(price_start_c, n_al - 1)])
+
+        # Safe energy-based fallback if alignment was omitted
+        if len(group_windows) != len(spoken_groups) or price_rel_sec is None:
+            all_chunks = spoken_groups + [price_text]
+            all_wins = align_group_windows_by_energy(audio, all_chunks, start_offset_sec=0.0, sample_rate=sample_rate)
+            group_windows = all_wins[: len(spoken_groups)]
+            price_rel_sec = all_wins[-1][0] if all_wins else max(0.5, total_dur * 0.72)
+
+        return audio, group_windows, price_rel_sec
+
+
+def load_elevenlabs_tts(
+    api_key: Optional[str] = None,
+    voice_id: Optional[str] = None,
+    model_id: Optional[str] = None,
+) -> Optional[ElevenLabsKurdishTTS]:
+    key = (api_key or os.environ.get("ELEVENLABS_API_KEY") or "").strip()
+    if not key:
+        return None
+    vid = (voice_id or os.environ.get("ELEVENLABS_VOICE_ID") or "").strip() or None
+    mid = (model_id or os.environ.get("ELEVENLABS_MODEL_ID") or "").strip() or None
+    return ElevenLabsKurdishTTS(api_key=key, voice_id=vid, model_id=mid)
+
+
 def load_kurdish_tts(enabled: bool = True, cache_dir: Path = TTS_CACHE_DIR) -> Optional[KurdishTTSEngine]:
     if not enabled:
         return None
@@ -2346,6 +2498,7 @@ def build_final_audio_wav(
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
     voice_cloner: Optional[KurdishF5VoiceCloner] = None,
+    elevenlabs_tts: Optional[ElevenLabsKurdishTTS] = None,
     voice_mode: str = "synced",
     outro_voice_path: Optional[Path] = None,
     human_digit_clips: Optional[dict] = None,
@@ -2383,8 +2536,41 @@ def build_final_audio_wav(
     voice_start_sec = 0.85
     available_sec = max(3.2, outro_start_sec - voice_start_sec - 0.35)
 
+    # 2A-00. ELEVENLABS STUDIO KURDISH (eleven_v3, ckb) -> EXACT studio voice + exact ms timestamps!
+    if elevenlabs_tts is not None and not (human_digit_clips and len(human_digit_clips) == 10):
+        spoken_groups = build_natural_kurdish_phone_groups(groups)
+        price_text = price_to_kurdish_spoken(entry.price_iqd)
+        try:
+            el_audio, rel_group_wins, rel_price_s = elevenlabs_tts.synthesize_synced_kurdish(
+                spoken_groups=spoken_groups,
+                price_text=price_text,
+                ffmpeg_bin=ffmpeg_bin,
+                sample_rate=sample_rate,
+            )
+            tempo = 1.0
+            raw_dur = len(el_audio) / float(sample_rate)
+            if raw_dur > available_sec and available_sec > 2.0:
+                tempo = min(1.35, (raw_dur / available_sec) * 1.02)
+                el_audio = time_stretch_mono_atempo(
+                    el_audio, tempo=tempo, ffmpeg_bin=ffmpeg_bin, sample_rate=sample_rate
+                )
+
+            limit_idx = int(round((outro_start_sec - 0.14) * sample_rate))
+            ps = int(round(voice_start_sec * sample_rate))
+            pe = min(limit_idx, ps + len(el_audio))
+            if pe > ps:
+                voice_track[ps:pe] += el_audio[: pe - ps]
+
+            group_windows = [
+                (voice_start_sec + gs / tempo, voice_start_sec + ge / tempo)
+                for gs, ge in rel_group_wins
+            ]
+            price_start_sec = min(outro_start_sec - 0.65, voice_start_sec + rel_price_s / tempo)
+        except Exception as exc:
+            print(f"WARNING: ElevenLabs TTS failed for {entry.phone_display} ({exc}). Using clean music + SFX.")
+
     # 2A-0. ZERO-SHOT CLONED VOICE (`outro.mp3` speaker via Kurdish F5-TTS!) -> exact same voice throughout!
-    if voice_cloner is not None and voice_mode in ("synced", "full") and not (human_digit_clips and len(human_digit_clips) == 10):
+    if not group_windows and voice_cloner is not None and voice_mode in ("synced", "full") and not (human_digit_clips and len(human_digit_clips) == 10):
         spoken_groups = build_natural_kurdish_phone_groups(groups)
         phone_sentence = format_f5_phone_sentence(spoken_groups)
         price_sentence = price_to_kurdish_spoken(entry.price_iqd).rstrip(".")
@@ -2627,6 +2813,7 @@ def render_video(
     music_path: Optional[Path] = None,
     tts_engine: Optional[KurdishTTSEngine] = None,
     voice_cloner: Optional[KurdishF5VoiceCloner] = None,
+    elevenlabs_tts: Optional[ElevenLabsKurdishTTS] = None,
     voice_mode: str = "synced",
     outro_voice_path: Optional[Path] = None,
     human_digit_clips: Optional[dict] = None,
@@ -2705,6 +2892,7 @@ def render_video(
         music_path=music_path,
         tts_engine=tts_engine,
         voice_cloner=voice_cloner,
+        elevenlabs_tts=elevenlabs_tts,
         voice_mode=voice_mode,
         outro_voice_path=outro_voice_path,
         human_digit_clips=human_digit_clips,
@@ -3059,11 +3247,14 @@ def main() -> int:
     parser.add_argument("--logo", default=None, help="Path to logo image (default: logo.jpg)")
     parser.add_argument("--font", default=None, help="Path to Kurdish TrueType font (default: font.ttf)")
     parser.add_argument("--music", default=None, help="Optional MP3/WAV file or folder of music tracks")
+    parser.add_argument("--elevenlabs-key", default=None, help="ElevenLabs API key (or set ELEVENLABS_API_KEY)")
+    parser.add_argument("--elevenlabs-voice", default=None, help="ElevenLabs Voice ID (or set ELEVENLABS_VOICE_ID)")
+    parser.add_argument("--elevenlabs-model", default=None, help="ElevenLabs Model ID (default: eleven_v3)")
     parser.add_argument(
         "--voice-mode",
         choices=["none", "synced", "outro", "full"],
         default="none",
-        help="Voice mode: none (clean music + synced pop SFX + outro.mp3), synced/outro/full (experimental AI TTS)",
+        help="Offline fallback mode if ELEVENLABS_API_KEY is not set",
     )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
@@ -3120,9 +3311,19 @@ def main() -> int:
 
     tts_engine: Optional[KurdishTTSEngine] = None
     voice_cloner: Optional[KurdishF5VoiceCloner] = None
+    elevenlabs_tts = load_elevenlabs_tts(
+        api_key=args.elevenlabs_key,
+        voice_id=args.elevenlabs_voice,
+        model_id=args.elevenlabs_model,
+    )
     if outro_voice is not None:
         print(f"Outro voice: Custom studio recording ({outro_voice})")
-    if human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
+    if elevenlabs_tts is not None:
+        print(
+            f"Voiceover: ElevenLabs Kurdish Studio TTS active "
+            f"(model={elevenlabs_tts.model_id}, voice_id={elevenlabs_tts.voice_id})"
+        )
+    elif human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
         voice_cloner = load_kurdish_voice_cloner(
             outro_voice_path=outro_voice,
             ffmpeg_bin=ffmpeg_bin,
@@ -3130,11 +3331,11 @@ def main() -> int:
         )
         if voice_cloner is not None:
             print(f"Voiceover: Kurdish F5-TTS Zero-Shot Voice Cloning active (matching '{outro_voice.name}'!)")
-    if human_digit_clips is None and voice_cloner is None and args.voice_mode in ("synced", "outro", "full"):
+    if elevenlabs_tts is None and human_digit_clips is None and voice_cloner is None and args.voice_mode in ("synced", "outro", "full"):
         tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
         if tts_engine is not None:
             print(f"Voiceover: Studio-EQ Sorani Kurdish TTS fallback active (mode={args.voice_mode})")
-    elif human_digit_clips is None and voice_cloner is None and outro_voice is None:
+    elif elevenlabs_tts is None and human_digit_clips is None and voice_cloner is None and outro_voice is None:
         print("Voiceover: Off (clean music + entrance SFX)")
 
     rng = random.Random(args.seed)
@@ -3181,6 +3382,7 @@ def main() -> int:
             music_path=track_path,
             tts_engine=tts_engine,
             voice_cloner=voice_cloner,
+            elevenlabs_tts=elevenlabs_tts,
             voice_mode=args.voice_mode,
             outro_voice_path=outro_voice,
             human_digit_clips=human_digit_clips,
