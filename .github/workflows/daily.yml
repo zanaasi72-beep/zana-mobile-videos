@@ -32,18 +32,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Cache Sorani Kurdish TTS voice model
-        uses: actions/cache@v4
-        with:
-          path: .tts_cache
-          key: kurdish-vekol-sorani-v1
-
       - name: Get Kurdistan date
         id: date
         run: |
           echo "today=$(TZ='Asia/Baghdad' date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
       - name: Generate 5 daily vertical videos
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
         run: |
           python make_videos.py --count 5 --output output
 
