@@ -1933,7 +1933,7 @@ class ElevenLabsKurdishTTS:
     in perfect sync!
     """
 
-    DEFAULT_VOICE_ID = "nPczCjzI2devNBz1zQrb"  # Brian - Deep, Resonant and Comforting (Free API premade)
+    DEFAULT_VOICE_ID = "cgSgspJ2msm6clMCkdW9"  # Jessica - Playful, Bright, Warm (Free API premade)
     DEFAULT_MODEL_ID = "eleven_v3"
 
     def __init__(
