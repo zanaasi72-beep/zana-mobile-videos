@@ -38,6 +38,9 @@ jobs:
           echo "today=$(TZ='Asia/Baghdad' date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
 
       - name: Generate 5 daily vertical videos
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ELEVENLABS_VOICE_ID: ${{ secrets.ELEVENLABS_VOICE_ID }}
         run: |
           python make_videos.py --count 5 --output output
 
