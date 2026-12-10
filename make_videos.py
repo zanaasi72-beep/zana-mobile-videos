@@ -2520,9 +2520,10 @@ def build_final_audio_wav(
 
     voice_track = np.zeros(n_samples, dtype=np.float32)
 
-    # 1. Place human outro recording (`outro.mp3`) cleanly near the end of the video
+    # 1. Decide whether a custom human outro.mp3 should override the unified Sorani voice
     outro_start_sec = duration - 0.50
-    if outro_voice_path is not None:
+    use_external_outro = (outro_voice_path is not None) and (voice_mode != "sorani")
+    if use_external_outro and outro_voice_path is not None:
         clip = decode_audio_clip_mono(outro_voice_path, ffmpeg_bin, sample_rate, trim_silence=True)
         end_margin = int(round(0.45 * sample_rate))
         start_idx = max(int(round(1.5 * sample_rate)), n_samples - end_margin - len(clip))
@@ -2533,11 +2534,80 @@ def build_final_audio_wav(
 
     group_windows: List[Tuple[float, float]] = []
     price_start_sec = 0.85 + len(groups) * 0.85
-    voice_start_sec = 0.85
+    voice_start_sec = 0.72
     available_sec = max(3.2, outro_start_sec - voice_start_sec - 0.35)
 
-    # 2A-00. ELEVENLABS STUDIO KURDISH (eleven_v3, ckb) -> EXACT studio voice + exact ms timestamps!
-    if elevenlabs_tts is not None and not (human_digit_clips and len(human_digit_clips) == 10):
+    # 2A-000. PURE NATIVE SORANI KURDISH UNIFIED VOICE (Vekol ONNX + Warm Studio EQ)
+    # 100% authentic Sorani Kurdish accent (zero Persian accent, zero skipped numbers, zero API fees!)
+    if voice_mode == "sorani" and tts_engine is not None and not (human_digit_clips and len(human_digit_clips) == 10):
+        spoken_groups = build_natural_kurdish_phone_groups(groups)
+        # Prefixing "ژمارە:" warms up the first syllable so "سفر" is always crisp and natural!
+        phone_sentence = f"ژمارە: {'، '.join(spoken_groups)}."
+        price_sentence = price_to_kurdish_spoken(entry.price_iqd)
+        outro_sentence = VOICE_OUTRO_KURDISH
+
+        def _synth_vekol_parts(lscale: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            def _one(txt: str) -> np.ndarray:
+                raw = tts_engine.synthesize_line(txt, length_scale=lscale)
+                out_len = max(1, int(round(len(raw) * sample_rate / float(tts_engine.sample_rate))))
+                rs = np.interp(
+                    np.linspace(0.0, 1.0, out_len, dtype=np.float64),
+                    np.linspace(0.0, 1.0, len(raw), dtype=np.float64),
+                    raw,
+                ).astype(np.float32)
+                return trim_and_normalize_voice_clip(rs, sample_rate=sample_rate, trim_silence=True)
+
+            return _one(phone_sentence), _one(price_sentence), _one(outro_sentence)
+
+        gap_price = 0.25
+        gap_outro = 0.38
+        total_budget = max(5.0, duration - voice_start_sec - 0.48)
+        p_wav, pr_wav, o_wav = _synth_vekol_parts(1.06)
+        total_need = (len(p_wav) + len(pr_wav) + len(o_wav)) / float(sample_rate) + gap_price + gap_outro
+        if total_need > total_budget:
+            scale_factor = max(0.76, (total_budget / total_need) * 0.96)
+            gap_price = 0.18
+            gap_outro = 0.28
+            p_wav, pr_wav, o_wav = _synth_vekol_parts(1.06 * scale_factor)
+
+        # Apply warm studio EQ to each part so the entire 14s video is one rich, cohesive Kurdish voice
+        p_wav = studio_eq_voice_mono(p_wav, ffmpeg_bin, sample_rate)
+        pr_wav = studio_eq_voice_mono(pr_wav, ffmpeg_bin, sample_rate)
+        o_wav = studio_eq_voice_mono(o_wav, ffmpeg_bin, sample_rate)
+
+        max_end_idx = int(round((duration - 0.42) * sample_rate))
+        ps = int(round(voice_start_sec * sample_rate))
+        pe = min(max_end_idx, ps + len(p_wav))
+        if pe > ps:
+            voice_track[ps:pe] += p_wav[: pe - ps]
+
+        # Align groups skipping the initial "ژمارە:" prefix (~0.52s) so 0770 pops right when "سفر" begins!
+        prefix_skip_sec = min(0.55, (len(p_wav) / float(sample_rate)) * 0.14)
+        skip_i = int(round(prefix_skip_sec * sample_rate))
+        phone_body = p_wav[skip_i : max(skip_i + 1, pe - ps)]
+        group_windows = align_group_windows_by_energy(
+            phone_body,
+            spoken_groups,
+            start_offset_sec=voice_start_sec + prefix_skip_sec,
+            sample_rate=sample_rate,
+        )
+
+        price_start_sec = (pe / float(sample_rate)) + gap_price
+        prs = int(round(price_start_sec * sample_rate))
+        pre = min(max_end_idx, prs + len(pr_wav))
+        if pre > prs:
+            voice_track[prs:pre] += pr_wav[: pre - prs]
+
+        # Place matching Sorani Kurdish outro cleanly in the final stretch
+        outro_ideal_s = max((pre / float(sample_rate)) + gap_outro, (duration - 0.45) - (len(o_wav) / float(sample_rate)))
+        os_idx = int(round(outro_ideal_s * sample_rate))
+        oe_idx = min(max_end_idx, os_idx + len(o_wav))
+        if oe_idx > os_idx:
+            voice_track[os_idx:oe_idx] += o_wav[: oe_idx - os_idx]
+            outro_start_sec = os_idx / float(sample_rate)
+
+    # 2A-00. ELEVENLABS STUDIO KURDISH (only if explicitly selected)
+    elif elevenlabs_tts is not None and not (human_digit_clips and len(human_digit_clips) == 10):
         spoken_groups = build_natural_kurdish_phone_groups(groups)
         price_text = price_to_kurdish_spoken(entry.price_iqd)
         try:
@@ -3252,9 +3322,9 @@ def main() -> int:
     parser.add_argument("--elevenlabs-model", default=None, help="ElevenLabs Model ID (default: eleven_v3)")
     parser.add_argument(
         "--voice-mode",
-        choices=["none", "synced", "outro", "full"],
-        default="none",
-        help="Offline fallback mode if ELEVENLABS_API_KEY is not set",
+        choices=["sorani", "none", "elevenlabs", "synced", "outro", "full"],
+        default="sorani",
+        help="Voice mode: sorani (100%% pure Sorani Kurdish Vekol + studio EQ, default), none, elevenlabs",
     )
     parser.add_argument("--tts-cache", default=str(TTS_CACHE_DIR), help="Cache directory for Kurdish TTS model")
     parser.add_argument("--output", default="output", help="Output directory for MP4 files")
@@ -3311,18 +3381,23 @@ def main() -> int:
 
     tts_engine: Optional[KurdishTTSEngine] = None
     voice_cloner: Optional[KurdishF5VoiceCloner] = None
-    elevenlabs_tts = load_elevenlabs_tts(
-        api_key=args.elevenlabs_key,
-        voice_id=args.elevenlabs_voice,
-        model_id=args.elevenlabs_model,
-    )
-    if outro_voice is not None:
-        print(f"Outro voice: Custom studio recording ({outro_voice})")
-    if elevenlabs_tts is not None:
-        print(
-            f"Voiceover: ElevenLabs Kurdish Studio TTS active "
-            f"(model={elevenlabs_tts.model_id}, voice_id={elevenlabs_tts.voice_id})"
+    elevenlabs_tts: Optional[ElevenLabsKurdishTTS] = None
+
+    if args.voice_mode == "sorani" and human_digit_clips is None:
+        tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
+        if tts_engine is not None:
+            print("Voiceover: Pure Native Sorani Kurdish TTS (Vekol ONNX + Studio EQ) active")
+    elif args.voice_mode == "elevenlabs":
+        elevenlabs_tts = load_elevenlabs_tts(
+            api_key=args.elevenlabs_key,
+            voice_id=args.elevenlabs_voice,
+            model_id=args.elevenlabs_model,
         )
+        if elevenlabs_tts is not None:
+            print(
+                f"Voiceover: ElevenLabs TTS active "
+                f"(model={elevenlabs_tts.model_id}, voice_id={elevenlabs_tts.voice_id})"
+            )
     elif human_digit_clips is None and args.voice_mode in ("synced", "full") and outro_voice is not None:
         voice_cloner = load_kurdish_voice_cloner(
             outro_voice_path=outro_voice,
@@ -3331,11 +3406,9 @@ def main() -> int:
         )
         if voice_cloner is not None:
             print(f"Voiceover: Kurdish F5-TTS Zero-Shot Voice Cloning active (matching '{outro_voice.name}'!)")
-    if elevenlabs_tts is None and human_digit_clips is None and voice_cloner is None and args.voice_mode in ("synced", "outro", "full"):
-        tts_engine = load_kurdish_tts(enabled=True, cache_dir=Path(args.tts_cache))
-        if tts_engine is not None:
-            print(f"Voiceover: Studio-EQ Sorani Kurdish TTS fallback active (mode={args.voice_mode})")
-    elif elevenlabs_tts is None and human_digit_clips is None and voice_cloner is None and outro_voice is None:
+    if args.voice_mode != "sorani" and outro_voice is not None:
+        print(f"Outro voice: Custom studio recording ({outro_voice})")
+    if elevenlabs_tts is None and tts_engine is None and human_digit_clips is None and voice_cloner is None and outro_voice is None:
         print("Voiceover: Off (clean music + entrance SFX)")
 
     rng = random.Random(args.seed)
